@@ -65,7 +65,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.outlined.Assistant
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
@@ -132,9 +131,7 @@ fun SystemHubScreen(
     openRouterPool: OpenRouterPoolSnapshot = OpenRouterPoolSnapshot(),
     jarvTelemetry: OpenJarvisTelemetrySnapshot = OpenJarvisTelemetrySnapshot(),
     onRefreshFreeModels: () -> Unit = {},
-    onSetDefaultAssistant: () -> Unit = {},
-    onOpenGodsEye: () -> Unit = {},
-    onRunMorningBrief: () -> Unit = {}
+    onSetDefaultAssistant: () -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     var cityDraft by remember(settings.defaultCity) { mutableStateOf(settings.defaultCity) }
@@ -559,7 +556,7 @@ fun SystemHubScreen(
             }
 
             item {
-                SettingsSection("ASISTENTE HOME Y GOD'S EYE 16:9") {
+                SettingsSection("ASISTENTE PREDETERMINADO (BOTÓN HOME)") {
                     Text(
                         text = "Establece C.A.P.I.T.A.I.N. como asistente predeterminado para invocarlo manteniendo pulsado el botón Home desde cualquier app.",
                         style = MaterialTheme.typography.bodySmall,
@@ -575,28 +572,6 @@ fun SystemHubScreen(
                         Icon(Icons.Outlined.Assistant, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Establecer como asistente predeterminado")
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = onOpenGodsEye,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("open_godseye_button")
-                        ) {
-                            Icon(Icons.Outlined.Public, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanPresence)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("God's Eye 16:9", maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = onRunMorningBrief,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("open_morning_brief_button")
-                        ) {
-                            Text("Morning Brief", maxLines = 1)
-                        }
                     }
                 }
             }

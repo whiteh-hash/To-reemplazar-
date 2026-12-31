@@ -186,13 +186,8 @@ fun ReportTheaterScreen(
                 if (godsEye != null && godsEye.active && godsEye.isExpanded) {
                     GodsEyeStage16x9(
                         state = godsEye,
-                        onToggleLayer = onGodsEyeToggleLayer,
-                        onSelectShader = onGodsEyeSelectShader,
-                        onSelectEntity = onGodsEyeSelectEntity,
                         onToggleExpanded = onGodsEyeToggleExpanded,
-                        onToggle3DGlobe = onGodsEyeToggle3D,
                         onRefresh = onGodsEyeRefresh,
-                        onAnalyzeInUbuntu = onGodsEyeAnalyzeInUbuntu,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -201,13 +196,8 @@ fun ReportTheaterScreen(
                     if (godsEye != null && godsEye.active) {
                         GodsEyeStage16x9(
                             state = godsEye,
-                            onToggleLayer = onGodsEyeToggleLayer,
-                            onSelectShader = onGodsEyeSelectShader,
-                            onSelectEntity = onGodsEyeSelectEntity,
                             onToggleExpanded = onGodsEyeToggleExpanded,
-                            onToggle3DGlobe = onGodsEyeToggle3D,
                             onRefresh = onGodsEyeRefresh,
-                            onAnalyzeInUbuntu = onGodsEyeAnalyzeInUbuntu,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(8.dp))

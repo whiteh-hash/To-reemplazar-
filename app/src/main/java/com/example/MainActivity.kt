@@ -103,7 +103,6 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.assist.CapitainVoiceInteractionService
-import com.example.godseye.GodsEyeStage16x9
 import com.example.system.CapitainTileService
 import com.example.tools.PendingConfirmation
 import com.example.ui.AppDestination
@@ -722,9 +721,7 @@ private fun CapitainRoot(
                                 openRouterPool = uiState.openRouterPool,
                                 jarvTelemetry = uiState.jarvTelemetry,
                                 onRefreshFreeModels = { viewModel.refreshOpenRouterFreeModels() },
-                                onSetDefaultAssistant = { requestDefaultAssistantRole() },
-                                onOpenGodsEye = { viewModel.openGodsEye(asReport = false) },
-                                onRunMorningBrief = { viewModel.runMorningBrief("UI") }
+                                onSetDefaultAssistant = { requestDefaultAssistantRole() }
                             )
                         }
                     }
@@ -854,30 +851,6 @@ private fun CapitainRoot(
                     viewModel.navigate(AppDestination.TERMINAL)
                 }
             )
-        }
-
-        val standaloneGodsEye = uiState.godsEyeOverlay
-        if (standaloneGodsEye != null && uiState.activeReport == null) {
-            BackHandler { viewModel.closeGodsEyeOverlay() }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(ObsidianVoid.copy(alpha = 0.88f))
-                    .padding(horizontal = 12.dp, vertical = 20.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                GodsEyeStage16x9(
-                    state = standaloneGodsEye,
-                    onToggleLayer = { viewModel.toggleGodsEyeLayer(it) },
-                    onSelectShader = { viewModel.setGodsEyeShader(it) },
-                    onSelectEntity = { viewModel.selectGodsEyeEntity(it) },
-                    onToggleExpanded = { viewModel.toggleGodsEyeExpanded() },
-                    onToggle3DGlobe = { viewModel.toggleGodsEye3D() },
-                    onRefresh = { viewModel.refreshGodsEyeCurrent() },
-                    onAnalyzeInUbuntu = { viewModel.analyzeGodsEyeEntityInUbuntu(it) },
-                    onClose = { viewModel.closeGodsEyeOverlay() }
-                )
-            }
         }
 
         if (uiState.showTokenModal) {

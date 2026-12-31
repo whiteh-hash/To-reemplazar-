@@ -129,10 +129,10 @@ object DeterministicRouter {
                 query = original,
                 regionCode = region.code,
                 layers = GeoCatalog.inferLayersFromText(original),
-                asReport = false
+                asReport = true
             )
         }
-        val isReportIntent = text.contains("informe") || text.contains("reporte") || text.contains("briefing") || text.contains("dame un resumen") || text.contains("panorama")
+        val isReportIntent = text.contains("informe") || text.contains("reporte") || text.contains("briefing") || text.contains("dame un resumen") || text.contains("panorama") || text.contains("protocolo")
         val isLiveGeoFeedIntent = text.contains("sismo") || text.contains("terremoto") || text.contains("vuelos") || text.contains("satélite") || text.contains("satelite") || text.contains("lanzamiento")
         if ((isReportIntent && GeoCatalog.isGeographicQuery(original)) || (isLiveGeoFeedIntent && (GeoCatalog.findRegionInText(original) != null || text.contains("en vivo") || text.contains("ahora") || text.contains("mapa")))) {
             val region = GeoCatalog.findRegionInText(original) ?: GeoCatalog.GLOBAL

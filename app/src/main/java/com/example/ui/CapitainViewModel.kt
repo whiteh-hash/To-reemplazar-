@@ -158,7 +158,6 @@ data class CapitainUiState(
     val previewFileTitle: String? = null,
     val previewFileContent: String? = null,
     val focusTimer: FocusTimerState = FocusTimerState(),
-    val godsEyeOverlay: GodsEyeState? = null,
     val openRouterPool: OpenRouterPoolSnapshot = OpenRouterPoolSnapshot(),
     val jarvTelemetry: OpenJarvisTelemetrySnapshot = OpenJarvisTelemetrySnapshot()
 )
@@ -646,12 +645,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     val layers = localMatch.layers.ifEmpty {
                         setOf(GodsEyeLayer.QUAKES, GodsEyeLayer.FLIGHTS, GodsEyeLayer.HAZARDS, GodsEyeLayer.SATELLITES)
                     }
-                    if (localMatch.asReport) {
-                        runGodsEyeGeoReport(localMatch.query, region, layers, actor)
-                    } else {
-                        openGodsEye(region, layers, asReport = false)
-                        speakReply("God's Eye 16:9 activo sobre ${region.name}, jefe.", actor)
-                    }
+                    runGodsEyeGeoReport(localMatch.query, region, layers, actor)
                     return@launch
                 }
                 is DeterministicMatch.MorningBriefRequest -> {
@@ -2079,25 +2073,22 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun openGodsEye(
+    private fun openGodsEye(
         region: GeoRegion = GeoCatalog.GLOBAL,
         layers: Set<GodsEyeLayer> = setOf(GodsEyeLayer.QUAKES, GodsEyeLayer.FLIGHTS, GodsEyeLayer.HAZARDS, GodsEyeLayer.SATELLITES),
-        asReport: Boolean = false
+        styleUrlName: String = "normal"
     ) {
         val initial = GodsEyeState(
             active = true,
             region = region,
             activeLayers = layers,
             isLoading = true,
-            use3DGlobe = false,
-            statusBanner = "Sincronizando feeds reales…"
+            use3DGlobe = true,
+            styleUrlName = styleUrlName,
+            statusBanner = "Cargando God's Eye View oficial…"
         )
-        if (!asReport) {
-            _uiState.value = _uiState.value.copy(
-                godsEyeOverlay = initial,
-                destination = AppDestination.COMMAND
-            )
-        }
+        val currentReport = _uiState.value.activeReport ?: return
+        _uiState.value = _uiState.value.copy(activeReport = currentReport.copy(godsEyeState = initial))
         viewModelScope.launch {
             val bundle = godsEyeEngine.fetchLayers(region, layers, forceRefresh = false)
             val updated = initial.copy(
@@ -2105,14 +2096,10 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 layerStatuses = bundle.statuses,
                 isLoading = false,
                 lastUpdatedMs = System.currentTimeMillis(),
-                statusBanner = "${bundle.entities.size} señales activas"
+                statusBanner = "${bundle.entities.size} señales en vivo"
             )
-            val currentReport = _uiState.value.activeReport
-            if (asReport && currentReport != null) {
-                _uiState.value = _uiState.value.copy(activeReport = currentReport.copy(godsEyeState = updated))
-            } else {
-                _uiState.value = _uiState.value.copy(godsEyeOverlay = updated)
-            }
+            val latestReport = _uiState.value.activeReport ?: return@launch
+            _uiState.value = _uiState.value.copy(activeReport = latestReport.copy(godsEyeState = updated))
         }
     }
 
@@ -2122,16 +2109,18 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         layers: Set<GodsEyeLayer>,
         actor: String
     ) {
+        val styleUrlName = GeoCatalog.inferStyleUrlName(query)
         _uiState.value = _uiState.value.copy(
             presenceMode = PresenceMode.WORKING,
-            aura = AuraState(AuraPhase.SEARCHING, 0.18f, "Activando God's Eye 16:9 · ${region.name}")
+            aura = AuraState(AuraPhase.SEARCHING, 0.18f, "Iniciando protocolo God's Eye · ${region.name}")
         )
         val seedState = GodsEyeState(
             active = true,
             region = region,
             activeLayers = layers,
             isLoading = true,
-            use3DGlobe = false
+            use3DGlobe = true,
+            styleUrlName = styleUrlName
         )
         openGeneratedReport(
             title = region.name,
@@ -2157,7 +2146,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             isLoading = false,
             lastUpdatedMs = System.currentTimeMillis()
         )
-        val searchRes = runCatching { scraper.search(query, maxResults = 4) }.getOrNull()
+        val searchQuery = if (region.code == "WORLD") {
+            "noticias mundiales de hoy panorama global"
+        } else {
+            "noticias ${region.name} hoy"
+        }
+        val searchRes = runCatching { scraper.search(searchQuery, maxResults = 4) }.getOrNull()
         val extraPanels = mutableListOf<ReportPanel>()
         bundle.statuses.values.forEach { st ->
             extraPanels += ReportPanel(
@@ -2232,34 +2226,23 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         refreshGodsEyeLayers(state.region, state.activeLayers, forceRefresh = true)
     }
 
-    fun closeGodsEyeOverlay() {
-        _uiState.value = _uiState.value.copy(godsEyeOverlay = null)
-    }
-
     fun analyzeGodsEyeEntityInUbuntu(entity: GodsEyeEntity) {
         val safeLabel = entity.label.replace("'", "")
         val cmd = "mkdir -p reportes && echo '${entity.layer.label}: $safeLabel | ${"%.3f".format(entity.lat)}, ${"%.3f".format(entity.lon)} | ${entity.magnitudeOrSpeed} | Fuente: ${entity.sourceName}' > reportes/godseye_ultimo.txt && cat reportes/godseye_ultimo.txt"
-        _uiState.value = _uiState.value.copy(godsEyeOverlay = null)
         viewModelScope.launch {
             handleAgentUbuntuCommand(cmd, "GODSEYE")
         }
     }
 
     private fun currentGodsEyeState(): GodsEyeState? =
-        _uiState.value.activeReport?.godsEyeState ?: _uiState.value.godsEyeOverlay
+        _uiState.value.activeReport?.godsEyeState
 
     private fun updateCurrentGodsEye(transform: (GodsEyeState) -> GodsEyeState) {
-        val report = _uiState.value.activeReport
-        if (report?.godsEyeState != null) {
-            _uiState.value = _uiState.value.copy(
-                activeReport = report.copy(godsEyeState = transform(report.godsEyeState))
-            )
-            return
-        }
-        val overlay = _uiState.value.godsEyeOverlay
-        if (overlay != null) {
-            _uiState.value = _uiState.value.copy(godsEyeOverlay = transform(overlay))
-        }
+        val report = _uiState.value.activeReport ?: return
+        val existing = report.godsEyeState ?: return
+        _uiState.value = _uiState.value.copy(
+            activeReport = report.copy(godsEyeState = transform(existing))
+        )
     }
 
     private fun refreshGodsEyeLayers(
@@ -2319,7 +2302,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         runDirectScrapeBriefing(query)
         val region = GeoCatalog.findRegionInText(query)
         if (region != null) {
-            openGodsEye(region, GeoCatalog.inferLayersFromText(query), asReport = true)
+            openGodsEye(region, GeoCatalog.inferLayersFromText(query), GeoCatalog.inferStyleUrlName(query))
         }
     }
 

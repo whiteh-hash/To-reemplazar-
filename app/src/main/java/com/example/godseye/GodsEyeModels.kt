@@ -81,10 +81,31 @@ data class GodsEyeState(
     val isExpanded: Boolean = false,
     val use3DGlobe: Boolean = true,
     val lastUpdatedMs: Long = 0L,
-    val statusBanner: String = ""
+    val statusBanner: String = "",
+    val styleUrlName: String = "normal"
 ) {
     val visibleEntities: List<GodsEyeEntity>
         get() = entities.filter { it.layer in activeLayers }
+
+    /**
+     * Exact official God's Eye View share-link format verified from
+     * bilawalsidhu/gods-eye-view (src/sharelink.js & src/view/index.js).
+     */
+    val officialUrl: String
+        get() {
+            val altMeters = when {
+                region.code == "WORLD" -> 16_500_000
+                region.zoom >= 6.0f -> 850_000
+                region.zoom >= 4.5f -> 2_100_000
+                else -> 4_800_000
+            }
+            val safeStyle = styleUrlName.takeIf {
+                it in setOf("normal", "crt", "nvg", "flir", "anime", "noir")
+            } ?: "normal"
+            return "https://app.godseyeview.ai/#lat=${"%.4f".format(java.util.Locale.US, region.lat)}" +
+                "&lon=${"%.4f".format(java.util.Locale.US, region.lon)}" +
+                "&alt=$altMeters&heading=0&pitch=-75&style=$safeStyle&hud=tactical&hv=1&map=esri-imagery"
+        }
 }
 
 object GeoCatalog {
@@ -466,11 +487,24 @@ object GeoCatalog {
         return norm.contains("god's eye") ||
             norm.contains("gods eye") ||
             norm.contains("god eye") ||
+            norm.contains("god eyes") ||
+            norm.contains("god's eyes") ||
             norm.contains("godseye") ||
             norm.contains("ojo de dios") ||
             norm.contains("vista de dios") ||
-            norm.contains("mapa tactico") ||
-            norm.contains("globo 3d")
+            norm.contains("protocolo de informe")
+    }
+
+    fun inferStyleUrlName(raw: String): String {
+        val norm = normalize(raw)
+        return when {
+            norm.contains("flir") || norm.contains("termic") -> "flir"
+            norm.contains("nvg") || norm.contains("nocturn") || norm.contains("vision nocturna") -> "nvg"
+            norm.contains("crt") || norm.contains("retro") -> "crt"
+            norm.contains("noir") -> "noir"
+            norm.contains("anime") -> "anime"
+            else -> "normal"
+        }
     }
 
     fun isGeographicQuery(raw: String): Boolean {
