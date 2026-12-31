@@ -112,6 +112,11 @@ class VoiceEngine(private val context: Context) {
     @Volatile private var activeUtteranceId = ""
     @Volatile private var currentBeatIntensity = 1.0f
     @Volatile private var mediaSilenceActive = false
+    private val streamLock = Any()
+    private val streamSentenceQueue = ArrayDeque<String>()
+    @Volatile private var streamSpeechActive = false
+    @Volatile private var streamSpeechEnded = false
+    @Volatile private var streamSessionId = -1
 
     private val _amplitude = MutableStateFlow(0f)
     val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
@@ -566,6 +571,43 @@ class VoiceEngine(private val context: Context) {
         if (sessionId != activeSessionId) return
         cancelBeatWatchdog()
         cancelPrefetch()
+        val nextStreamSentence = synchronized(streamLock) {
+            if (streamSpeechActive && sessionId == streamSessionId && !mediaSilenceActive && streamSentenceQueue.isNotEmpty()) {
+                streamSentenceQueue.removeFirst()
+            } else null
+        }
+        if (nextStreamSentence != null) {
+            val nextBeats = SpeechProsodyEngine.buildBeats(nextStreamSentence)
+            if (nextBeats.isNotEmpty()) {
+                activeBeats = nextBeats
+                mainHandler.post {
+                    if (!mediaSilenceActive && activeSessionId == sessionId) {
+                        speakBeat(sessionId, nextBeats, 0)
+                    }
+                }
+                return
+            }
+        }
+        val stillWaitingForStream = synchronized(streamLock) {
+            if (streamSpeechActive && sessionId == streamSessionId) {
+                if (streamSpeechEnded || mediaSilenceActive) {
+                    streamSpeechActive = false
+                    streamSpeechEnded = false
+                    streamSessionId = -1
+                    false
+                } else {
+                    true
+                }
+            } else false
+        }
+        if (stillWaitingForStream) {
+            stopSpeakingEnvelope()
+            releaseKokoroPlayer()
+            _isSpeaking.value = false
+            _amplitude.value = 0f
+            activeBeats = emptyList()
+            return
+        }
         stopSpeakingEnvelope()
         releaseKokoroPlayer()
         abandonAudioFocusIfHeld()
@@ -925,6 +967,78 @@ class VoiceEngine(private val context: Context) {
         }
     }
 
+    fun beginStreamSpeech(onFinished: () -> Unit = {}) {
+        if (mediaSilenceActive) {
+            onFinished()
+            return
+        }
+        cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
+        kokoroJob?.cancel()
+        kokoroClient.cancelActive()
+        releaseKokoroPlayer()
+        val sid = sessionSeq.incrementAndGet()
+        activeSessionId = sid
+        activeBeats = emptyList()
+        onSpeakFinished = onFinished
+        synchronized(streamLock) {
+            streamSentenceQueue.clear()
+            streamSpeechActive = true
+            streamSpeechEnded = false
+            streamSessionId = sid
+        }
+    }
+
+    fun enqueueStreamSentence(sentence: String) {
+        val clean = sentence.trim()
+        if (clean.isEmpty() || mediaSilenceActive) return
+        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady && !kokoroClient.isCircuitOpen(kokoroConfig)
+        if (!ttsReady && !canUseKokoro) {
+            initTextToSpeech()
+            return
+        }
+        val shouldStartNow: Boolean
+        val sid: Int
+        synchronized(streamLock) {
+            if (!streamSpeechActive || streamSessionId != activeSessionId) return
+            sid = streamSessionId
+            if (activeBeats.isEmpty() && !_isSpeaking.value) {
+                shouldStartNow = true
+            } else {
+                streamSentenceQueue.addLast(clean)
+                shouldStartNow = false
+            }
+        }
+        if (shouldStartNow) {
+            val beats = SpeechProsodyEngine.buildBeats(clean)
+            if (beats.isEmpty()) return
+            activeBeats = beats
+            mainHandler.post {
+                if (!mediaSilenceActive && activeSessionId == sid) {
+                    speakBeat(sid, beats, 0)
+                }
+            }
+        }
+    }
+
+    fun endStreamSpeech() {
+        val shouldFinishNow: Boolean
+        val sid: Int
+        synchronized(streamLock) {
+            streamSpeechEnded = true
+            sid = streamSessionId
+            shouldFinishNow = streamSpeechActive &&
+                sid == activeSessionId &&
+                activeBeats.isEmpty() &&
+                streamSentenceQueue.isEmpty() &&
+                !_isSpeaking.value
+        }
+        if (shouldFinishNow && sid > 0) {
+            finishSession(sid)
+        }
+    }
+
     fun speakQuickStatus(phrase: String) {
         if (mediaSilenceActive || _isListening.value || _isSpeaking.value) return
         val beats = SpeechProsodyEngine.buildBeats(phrase)
@@ -987,6 +1101,12 @@ class VoiceEngine(private val context: Context) {
 
     fun stopSpeaking() {
         pendingSpeech = null
+        synchronized(streamLock) {
+            streamSentenceQueue.clear()
+            streamSpeechActive = false
+            streamSpeechEnded = false
+            streamSessionId = -1
+        }
         cancelPendingBeat()
         cancelBeatWatchdog()
         cancelPrefetch()

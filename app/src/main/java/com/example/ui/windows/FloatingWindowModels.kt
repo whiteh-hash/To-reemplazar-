@@ -26,6 +26,95 @@ data class FloatingWindowState(
     val loadSeq: Int = 1
 )
 
+data class WindowGridRect(
+    val xDp: Float,
+    val yDp: Float,
+    val widthDp: Float,
+    val heightDp: Float
+)
+
+object WindowLayoutSolver {
+    const val MIN_SPLIT = 0.28f
+    const val MAX_SPLIT = 0.72f
+
+    /**
+     * Computes strictly non-overlapping bounds for 1..4 visible panes.
+     * Supports live resizing via shared [splitX] and [splitY] ratios so enlarging one pane
+     * shrinks its neighbors cleanly without ever overlapping, even on compact phone widths.
+     */
+    fun computeTiledRects(
+        count: Int,
+        containerWidthDp: Float,
+        containerHeightDp: Float,
+        topInsetDp: Float = 56f,
+        bottomInsetDp: Float = 66f,
+        sideInsetDp: Float = 6f,
+        gapDp: Float = 6f,
+        splitX: Float = 0.5f,
+        splitY: Float = 0.5f
+    ): List<WindowGridRect> {
+        val n = count.coerceIn(0, 4)
+        if (n == 0) return emptyList()
+
+        val sx = splitX.coerceIn(MIN_SPLIT, MAX_SPLIT)
+        val sy = splitY.coerceIn(MIN_SPLIT, MAX_SPLIT)
+        val areaW = (containerWidthDp - sideInsetDp * 2f).coerceAtLeast(160f)
+        val areaH = (containerHeightDp - topInsetDp - bottomInsetDp).coerceAtLeast(160f)
+        val x0 = sideInsetDp
+        val y0 = topInsetDp
+
+        return when (n) {
+            1 -> listOf(
+                WindowGridRect(x0, y0, areaW, areaH)
+            )
+            2 -> {
+                // On wide screens (tablets/landscape) split side-by-side; on portrait phones stack vertically.
+                if (containerWidthDp >= 640f) {
+                    val leftW = ((areaW - gapDp) * sx).coerceAtLeast(120f)
+                    val rightW = (areaW - gapDp - leftW).coerceAtLeast(120f)
+                    listOf(
+                        WindowGridRect(x0, y0, leftW, areaH),
+                        WindowGridRect(x0 + leftW + gapDp, y0, rightW, areaH)
+                    )
+                } else {
+                    val topH = ((areaH - gapDp) * sy).coerceAtLeast(110f)
+                    val botH = (areaH - gapDp - topH).coerceAtLeast(110f)
+                    listOf(
+                        WindowGridRect(x0, y0, areaW, topH),
+                        WindowGridRect(x0, y0 + topH + gapDp, areaW, botH)
+                    )
+                }
+            }
+            3 -> {
+                val topH = ((areaH - gapDp) * sy).coerceAtLeast(110f)
+                val botH = (areaH - gapDp - topH).coerceAtLeast(110f)
+                val botY = y0 + topH + gapDp
+                val leftW = ((areaW - gapDp) * sx).coerceAtLeast(100f)
+                val rightW = (areaW - gapDp - leftW).coerceAtLeast(100f)
+                listOf(
+                    WindowGridRect(x0, y0, areaW, topH),
+                    WindowGridRect(x0, botY, leftW, botH),
+                    WindowGridRect(x0 + leftW + gapDp, botY, rightW, botH)
+                )
+            }
+            else -> {
+                val leftW = ((areaW - gapDp) * sx).coerceAtLeast(100f)
+                val rightW = (areaW - gapDp - leftW).coerceAtLeast(100f)
+                val topH = ((areaH - gapDp) * sy).coerceAtLeast(100f)
+                val botH = (areaH - gapDp - topH).coerceAtLeast(100f)
+                val rightX = x0 + leftW + gapDp
+                val botY = y0 + topH + gapDp
+                listOf(
+                    WindowGridRect(x0, y0, leftW, topH),
+                    WindowGridRect(rightX, y0, rightW, topH),
+                    WindowGridRect(x0, botY, leftW, botH),
+                    WindowGridRect(rightX, botY, rightW, botH)
+                )
+            }
+        }
+    }
+}
+
 data class InAppAppEntry(
     val key: String,
     val displayName: String,

@@ -57,6 +57,7 @@ object ShellPolicyGuard {
         "help", "ls", "ll", "la", "tree", "cat", "write", "append", "mkdir", "touch",
         "cp", "mv", "rm", "find", "grep", "head", "tail", "wc", "stat", "du",
         "sort", "uniq", "cut", "tr", "rev", "sed", "seq", "nl", "dirname", "basename",
+        "tee", "diff", "xargs", "exit", "return",
         "sha256", "hash", "base64", "calc", "json", "csv", "zip", "unzip",
         "sysinfo", "neofetch", "screenfetch", "env", "printenv", "export", "unset",
         "alias", "unalias", "cd", "pwd", "which", "type", "sleep", "true", "false",

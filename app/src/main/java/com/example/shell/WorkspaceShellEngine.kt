@@ -11,11 +11,22 @@ import android.util.Base64
 import com.example.shizuku.ShizukuGateway
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -38,13 +49,18 @@ class WorkspaceShellEngine(
     private val playbooksDir: File = File(rootDir, "playbooks").apply { mkdirs() }
     private val reportsDir: File = File(rootDir, "reportes").apply { mkdirs() }
     private val historyFile: File = File(rootDir, ".shell_history")
+    private val rcFile: File = File(rootDir, ".capitainrc")
     private val maxOutputChars = 8_000
     private val maxFileBytes = 512_000L
     private val maxHistoryLines = 120
+    private val maxScriptDepth = 8
+    private val defaultEnvKeys = setOf("USER", "HOSTNAME", "HOME", "PWD", "SHELL", "TERM", "UBUNTU_VERSION", "PATH", "STORAGE", "LANG", "?", "#", "@", "*", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+    private val defaultAliasKeys = setOf("ll", "la", "..", "cls", "u", "gs", "nf", "st")
+    private val persistedEnvKeys = ConcurrentHashMap.newKeySet<String>()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -53,6 +69,7 @@ class WorkspaceShellEngine(
     @Volatile private var currentRelDir: String = ""
     @Volatile private var inMountedStorage: Boolean = false
     @Volatile private var storageRelDir: String = ""
+    @Volatile private var lastExitCode: Int = 0
     private val envVars = ConcurrentHashMap<String, String>()
     private val aliases = ConcurrentHashMap<String, String>()
     private val executableScripts = ConcurrentHashMap.newKeySet<String>()
@@ -61,6 +78,7 @@ class WorkspaceShellEngine(
         UbuntuAssetsBootstrap.ensureExtracted(context, rootDir, scriptsDir)
         seedDefaultsIfNeeded()
         seedShellState()
+        loadCapitainRc()
     }
 
     private fun seedShellState() {
@@ -74,6 +92,7 @@ class WorkspaceShellEngine(
         envVars["PATH"] = "/workspace/scripts:/mnt/storage:/usr/local/bin:/usr/bin:/bin"
         envVars["STORAGE"] = "/mnt/storage"
         envVars["LANG"] = "es_419.UTF-8"
+        envVars["?"] = "0"
 
         aliases["ll"] = "ls -la"
         aliases["la"] = "ls -a"
@@ -83,6 +102,66 @@ class WorkspaceShellEngine(
         aliases["gs"] = "sysinfo"
         aliases["nf"] = "neofetch"
         aliases["st"] = "cd /mnt/storage"
+    }
+
+    private fun loadCapitainRc() {
+        if (!rcFile.exists()) return
+        runCatching {
+            rcFile.readLines(Charsets.UTF_8).forEach { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) return@forEach
+                when {
+                    line.startsWith("export ") -> {
+                        val body = line.removePrefix("export ").trim()
+                        if (body.contains('=')) {
+                            val k = body.substringBefore('=').trim()
+                            val v = body.substringAfter('=').trim().trim('"', '\'')
+                            if (k.matches(Regex("""^[A-Za-z_][A-Za-z0-9_]*$"""))) {
+                                envVars[k] = v
+                                persistedEnvKeys.add(k)
+                            }
+                        }
+                    }
+                    line.startsWith("alias ") -> {
+                        val body = line.removePrefix("alias ").trim()
+                        if (body.contains('=')) {
+                            val k = body.substringBefore('=').trim()
+                            val v = body.substringAfter('=').trim().trim('"', '\'')
+                            if (k.isNotBlank()) aliases[k] = v
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveCapitainRc() {
+        runCatching {
+            val content = buildString {
+                appendLine("# C.A.P.I.T.A.I.N. Ubuntu shell profile (.capitainrc)")
+                persistedEnvKeys.sorted().forEach { k ->
+                    envVars[k]?.let { v -> appendLine("export $k=\"${v.replace("\"", "\\\"")}\"") }
+                }
+                aliases.toSortedMap().forEach { (k, v) ->
+                    if (k !in defaultAliasKeys || aliases[k] != defaultAliasValue(k)) {
+                        appendLine("alias $k='${v.replace("'", "\\'")}'")
+                    }
+                }
+            }
+            rcFile.writeText(content, Charsets.UTF_8)
+        }
+    }
+
+    private fun defaultAliasValue(key: String): String? = when (key) {
+        "ll" -> "ls -la"
+        "la" -> "ls -a"
+        ".." -> "cd .."
+        "cls" -> "clear"
+        "u" -> "ubuntu"
+        "gs" -> "sysinfo"
+        "nf" -> "neofetch"
+        "st" -> "cd /mnt/storage"
+        else -> null
     }
 
     private fun seedDefaultsIfNeeded() {
@@ -318,7 +397,8 @@ class WorkspaceShellEngine(
     suspend fun executeCommand(
         rawCommand: String,
         allowShizuku: Boolean = true,
-        recordHistory: Boolean = true
+        recordHistory: Boolean = true,
+        onLine: (String) -> Unit = {}
     ): TerminalEntry = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         val trimmed = rawCommand.trim()
@@ -335,7 +415,7 @@ class WorkspaceShellEngine(
         if (recordHistory && !trimmed.equals("clear", ignoreCase = true) && !trimmed.equals("cls", ignoreCase = true)) {
             appendHistory(trimmed)
         }
-        val (out, src, isErr) = executeChain(trimmed, allowShizuku)
+        val (out, src, isErr) = executeChain(trimmed, allowShizuku, depth = 0, onLine = onLine)
         val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
         TerminalEntry(
             id = System.nanoTime(),
@@ -347,45 +427,94 @@ class WorkspaceShellEngine(
         )
     }
 
-    private suspend fun executeChain(rawLine: String, allowShizuku: Boolean): Triple<String, String, Boolean> {
+    private suspend fun executeChain(
+        rawLine: String,
+        allowShizuku: Boolean,
+        depth: Int = 0,
+        onLine: (String) -> Unit = {}
+    ): Triple<String, String, Boolean> {
+        coroutineContext.ensureActive()
+        if (depth > maxScriptDepth) {
+            return Triple("shell: límite de recursión alcanzado ($maxScriptDepth).", "UBUNTU · POLICY", true)
+        }
         val segments = AdvancedShellParser.splitChain(rawLine)
         if (segments.isEmpty()) return Triple("", "UBUNTU", false)
         val outputs = mutableListOf<String>()
         var lastFailed = false
         var lastSource = "UBUNTU"
         for (seg in segments) {
+            coroutineContext.ensureActive()
             val shouldRun = when (seg.runCondition) {
                 ChainOperator.NONE, ChainOperator.ALWAYS -> true
                 ChainOperator.AND -> !lastFailed
                 ChainOperator.OR -> lastFailed
             }
             if (!shouldRun) continue
-            val res = executePipeline(seg.command, allowShizuku)
-            if (res.second == "CLEAR") return res
-            if (res.first.isNotEmpty()) outputs.add(res.first)
+            val res = executePipeline(seg.command, allowShizuku, depth, onLine)
+            if (res.second == "CLEAR" || res.second == "EXIT" || res.second == "RETURN") return res
+            if (res.first.isNotEmpty()) {
+                outputs.add(res.first)
+                if (depth == 0 && !seg.command.startsWith("sh ") && !seg.command.startsWith("bash ") && !seg.command.startsWith("source ")) {
+                    res.first.lines().take(60).forEach { onLine(it) }
+                }
+            }
             lastSource = res.second
             lastFailed = res.third
+            if (lastExitCode == 0 && lastFailed) lastExitCode = 1
+            else if (!lastFailed) lastExitCode = 0
+            envVars["?"] = lastExitCode.toString()
         }
         return Triple(outputs.joinToString("\n"), lastSource, lastFailed)
     }
 
-    private suspend fun executePipeline(rawPipe: String, allowShizuku: Boolean): Triple<String, String, Boolean> {
+    private suspend fun executePipeline(
+        rawPipe: String,
+        allowShizuku: Boolean,
+        depth: Int = 0,
+        onLine: (String) -> Unit = {}
+    ): Triple<String, String, Boolean> {
         val stages = AdvancedShellParser.splitPipeline(rawPipe)
         if (stages.isEmpty()) return Triple("", "UBUNTU", false)
         var stdin: String? = null
         var lastOut = ""
         var lastSource = "UBUNTU"
         var lastErr = false
-        for (stageRaw in stages) {
-            val expandedVars = AdvancedShellParser.expandVariables(stageRaw, envVars)
+        for ((idx, stageRaw) in stages.withIndex()) {
+            coroutineContext.ensureActive()
+            val withCmdSubst = if (stageRaw.contains("$(") && depth < maxScriptDepth) {
+                AdvancedShellParser.expandCommandSubstitutions(stageRaw) { inner ->
+                    val sub = executeChain(inner, allowShizuku, depth + 1, onLine = {})
+                    sub.first
+                }
+            } else {
+                stageRaw
+            }
+            val expandedVars = AdvancedShellParser.expandVariables(withCmdSubst, envVars)
             val parsed = AdvancedShellParser.parseRedirection(expandedVars)
             val expandedCmd = AdvancedShellParser.expandAlias(parsed.rawCommand, aliases)
-            val res = executeSingleStage(expandedCmd, stdin, allowShizuku)
-            if (res.second == "CLEAR") return res
+
+            var stageStdin = stdin
+            if (parsed.inputFile != null) {
+                val inVp = resolveVirtualPath(parsed.inputFile)
+                    ?: return Triple("Ruta de entrada inválida: ${parsed.inputFile}", "UBUNTU · POLICY", true)
+                stageStdin = readTextVirtual(inVp).getOrElse {
+                    return Triple("No se pudo leer '${parsed.inputFile}': ${it.message ?: "no encontrado"}", sourceFor(inVp), true)
+                }
+            }
+
+            val isLastStage = idx == stages.lastIndex
+            val res = executeSingleStage(
+                command = expandedCmd,
+                stdin = stageStdin,
+                allowShizuku = allowShizuku,
+                depth = depth,
+                onLine = if (isLastStage && parsed.redirectFile == null) onLine else ({})
+            )
+            if (res.second == "CLEAR" || res.second == "EXIT" || res.second == "RETURN") return res
             lastOut = res.first
             lastSource = res.second
             lastErr = res.third
-            if (parsed.redirectFile != null && !lastErr) {
+            if (parsed.redirectFile != null && (!lastErr || parsed.mergeStderr)) {
                 val targetVp = resolveVirtualPath(parsed.redirectFile)
                 val payload = lastOut + if (lastOut.endsWith("\n") || lastOut.isEmpty()) "" else "\n"
                 val writeRes = if (targetVp != null) writeTextVirtual(targetVp, payload, parsed.redirectAppend)
@@ -396,6 +525,9 @@ class WorkspaceShellEngine(
                 lastOut = ""
                 lastSource = sourceFor(targetVp)
             }
+            if (parsed.mergeStderr && lastErr) {
+                lastErr = false
+            }
             stdin = lastOut
         }
         return Triple(lastOut, lastSource, lastErr)
@@ -404,16 +536,20 @@ class WorkspaceShellEngine(
     private suspend fun executeSingleStage(
         command: String,
         stdin: String?,
-        allowShizuku: Boolean
+        allowShizuku: Boolean,
+        depth: Int = 0,
+        onLine: (String) -> Unit = {}
     ): Triple<String, String, Boolean> {
+        coroutineContext.ensureActive()
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return Triple("", "UBUNTU", false)
         val tokens = ShellPolicyGuard.tokenize(trimmed)
-        val cmd = tokens.firstOrNull()?.lowercase().orEmpty()
+        val rawFirst = tokens.firstOrNull().orEmpty()
+        val cmd = rawFirst.lowercase()
         val args = if (tokens.size > 1) tokens.drop(1) else emptyList()
 
-        // Inline VAR=value assignment without export
-        if (tokens.size == 1 && cmd.contains('=') && cmd.substringBefore('=').matches(Regex("""^[a-z_][a-z0-9_]*$"""))) {
+        // Inline VAR=value assignment without export (supports uppercase & mixed-case!)
+        if (tokens.size == 1 && rawFirst.contains('=') && rawFirst.substringBefore('=').matches(Regex("""^[A-Za-z_][A-Za-z0-9_]*$"""))) {
             val k = trimmed.substringBefore('=').trim()
             val v = trimmed.substringAfter('=').trim().trim('"', '\'')
             envVars[k] = v
@@ -425,7 +561,7 @@ class WorkspaceShellEngine(
 
         return when {
             isSystemPathRead -> executeShizukuRead(trimmed, allowShizuku)
-            ShellPolicyGuard.isBuiltin(cmd) -> executeBuiltin(cmd, args, trimmed, stdin, allowShizuku)
+            ShellPolicyGuard.isBuiltin(cmd) -> executeBuiltin(cmd, args, trimmed, stdin, allowShizuku, depth, onLine)
             else -> executeShizukuRead(trimmed, allowShizuku)
         }
     }
@@ -453,7 +589,9 @@ class WorkspaceShellEngine(
         args: List<String>,
         raw: String,
         stdin: String?,
-        allowShizuku: Boolean
+        allowShizuku: Boolean,
+        depth: Int = 0,
+        onLine: (String) -> Unit = {}
     ): Triple<String, String, Boolean> = runCatching {
         when (cmd) {
             "help" -> Triple(buildHelpText(), "UBUNTU", false)
@@ -571,11 +709,19 @@ class WorkspaceShellEngine(
                 val v = joined.substringAfter('=').trim().trim('"', '\'')
                 if (k.matches(Regex("""^[A-Za-z_][A-Za-z0-9_]*$"""))) {
                     envVars[k] = v
+                    if (k !in defaultEnvKeys) {
+                        persistedEnvKeys.add(k)
+                        saveCapitainRc()
+                    }
                     Triple("export $k=$v", "UBUNTU", false)
                 } else Triple("export: identificador inválido '$k'", "UBUNTU", true)
             }
             "unset" -> {
-                args.forEach { envVars.remove(it) }
+                args.forEach {
+                    envVars.remove(it)
+                    persistedEnvKeys.remove(it)
+                }
+                saveCapitainRc()
                 Triple("", "UBUNTU", false)
             }
             "env", "printenv" -> {
@@ -591,6 +737,7 @@ class WorkspaceShellEngine(
                     val k = joined.substringBefore('=').trim()
                     val v = joined.substringAfter('=').trim().trim('"', '\'')
                     aliases[k] = v
+                    saveCapitainRc()
                     Triple("alias $k='$v'", "UBUNTU", false)
                 } else {
                     val v = aliases[joined]
@@ -600,6 +747,7 @@ class WorkspaceShellEngine(
             }
             "unalias" -> {
                 args.forEach { aliases.remove(it) }
+                saveCapitainRc()
                 Triple("", "UBUNTU", false)
             }
             "ls", "ll", "la" -> {
@@ -909,11 +1057,74 @@ class WorkspaceShellEngine(
                     .joinToString("\n") { "  ${formatBytes(it.length()).padStart(9)}  ${relativeOf(it)}" }
                 Triple("Ubuntu Workspace: ${files.size} archivos · ${formatBytes(total)}\n$biggest", "UBUNTU", false)
             }
+            "tee" -> {
+                val append = args.contains("-a")
+                val targetArg = args.firstOrNull { !it.startsWith("-") }
+                    ?: return@runCatching Triple("Uso: cmd | tee [-a] <archivo>", "UBUNTU", true)
+                val payload = stdin.orEmpty()
+                val vp = resolveVirtualPath(targetArg)
+                    ?: return@runCatching Triple("Ruta inválida: $targetArg", "UBUNTU · POLICY", true)
+                val toWrite = payload + if (payload.isEmpty() || payload.endsWith("\n")) "" else "\n"
+                writeTextVirtual(vp, toWrite, append = append).getOrElse {
+                    return@runCatching Triple(it.message ?: "Error en tee.", sourceFor(vp), true)
+                }
+                Triple(payload, sourceFor(vp), false)
+            }
+            "diff" -> {
+                val f1 = args.getOrNull(0)
+                val f2 = args.getOrNull(1)
+                if (f1 == null || f2 == null) return@runCatching Triple("Uso: diff <archivo1> <archivo2>", "UBUNTU", true)
+                val vp1 = resolveVirtualPath(f1) ?: return@runCatching Triple("Ruta inválida: $f1", "UBUNTU · POLICY", true)
+                val vp2 = resolveVirtualPath(f2) ?: return@runCatching Triple("Ruta inválida: $f2", "UBUNTU · POLICY", true)
+                val lines1 = readTextVirtual(vp1).getOrElse { return@runCatching Triple("diff: $f1: ${it.message}", sourceFor(vp1), true) }.lines()
+                val lines2 = readTextVirtual(vp2).getOrElse { return@runCatching Triple("diff: $f2: ${it.message}", sourceFor(vp2), true) }.lines()
+                val diffs = mutableListOf<String>()
+                val maxLen = maxOf(lines1.size, lines2.size)
+                for (i in 0 until maxLen) {
+                    val a = lines1.getOrNull(i)
+                    val b = lines2.getOrNull(i)
+                    if (a != b) {
+                        if (a != null) diffs.add("- ${i + 1}: $a")
+                        if (b != null) diffs.add("+ ${i + 1}: $b")
+                    }
+                    if (diffs.size >= 160) break
+                }
+                if (diffs.isEmpty()) Triple("Sin diferencias.", "UBUNTU", false)
+                else Triple(diffs.joinToString("\n"), "UBUNTU", true)
+            }
+            "xargs" -> {
+                val input = stdin.orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.take(30)
+                if (input.isEmpty()) return@runCatching Triple("", "UBUNTU", false)
+                val baseCmd = args.joinToString(" ").ifBlank { "echo" }
+                val outLines = mutableListOf<String>()
+                var anyErr = false
+                for (item in input) {
+                    coroutineContext.ensureActive()
+                    val full = if (baseCmd.contains("{}")) baseCmd.replace("{}", item) else "$baseCmd $item"
+                    val res = executeSingleStage(full, stdin = null, allowShizuku = allowShizuku, depth = depth + 1, onLine = onLine)
+                    if (res.first.isNotBlank()) outLines.add(res.first)
+                    if (res.third) anyErr = true
+                }
+                Triple(outLines.joinToString("\n"), "UBUNTU", anyErr)
+            }
+            "exit" -> {
+                val code = args.firstOrNull()?.toIntOrNull() ?: 0
+                lastExitCode = code
+                envVars["?"] = code.toString()
+                Triple(if (code != 0) "exit $code" else "", "EXIT", code != 0)
+            }
+            "return" -> {
+                val code = args.firstOrNull()?.toIntOrNull() ?: 0
+                lastExitCode = code
+                envVars["?"] = code.toString()
+                Triple("", "RETURN", code != 0)
+            }
             "sh", "bash", "source" -> {
-                val scriptPath = args.firstOrNull() ?: return@runCatching Triple("Uso: sh <script.sh>", "UBUNTU", true)
+                val scriptPath = args.firstOrNull() ?: return@runCatching Triple("Uso: sh <script.sh> [args...]", "UBUNTU", true)
+                val scriptArgs = args.drop(1)
                 val vp = resolveVirtualPath(scriptPath) ?: return@runCatching Triple("Ruta inválida: $scriptPath", "UBUNTU · POLICY", true)
                 val content = readTextVirtual(vp).getOrElse { return@runCatching Triple("Script no encontrado: $scriptPath", sourceFor(vp), true) }
-                runShellScript(content.lines(), allowShizuku, sourceFor(vp))
+                runShellScript(content.lines(), allowShizuku, sourceFor(vp), scriptArgs, depth + 1, onLine)
             }
             "curl" -> executeCurl(args)
             "apt" -> handleAptCommand(args)
@@ -988,35 +1199,270 @@ class WorkspaceShellEngine(
         }
     }.getOrElse { err -> Triple(err.message ?: "Error al ejecutar $cmd.", "UBUNTU", true) }
 
-    private suspend fun runShellScript(lines: List<String>, allowShizuku: Boolean, sourceTag: String = "UBUNTU"): Triple<String, String, Boolean> {
+    private suspend fun runShellScript(
+        lines: List<String>,
+        allowShizuku: Boolean,
+        sourceTag: String = "UBUNTU",
+        scriptArgs: List<String> = emptyList(),
+        depth: Int = 1,
+        onLine: (String) -> Unit = {}
+    ): Triple<String, String, Boolean> {
+        if (depth > maxScriptDepth) {
+            return Triple("sh: recursión máxima excedida ($maxScriptDepth).", sourceTag, true)
+        }
+        val savedArgs = (1..9).associate { "$it" to envVars["$it"] } +
+            mapOf("@" to envVars["@"], "*" to envVars["*"], "#" to envVars["#"])
+        scriptArgs.take(9).forEachIndexed { i, v -> envVars["${i + 1}"] = v }
+        for (i in (scriptArgs.size + 1)..9) envVars.remove("$i")
+        envVars["@"] = scriptArgs.joinToString(" ")
+        envVars["*"] = scriptArgs.joinToString(" ")
+        envVars["#"] = scriptArgs.size.toString()
+
         val output = mutableListOf<String>()
         var anyError = false
-        for (rawLine in lines.take(120)) {
-            val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            val res = executeChain(line, allowShizuku)
-            if (res.first.isNotBlank()) output.add(res.first)
-            if (res.third) {
-                anyError = true
-                break
+        try {
+            val cleanLines = lines.take(240)
+            var idx = 0
+            while (idx < cleanLines.size) {
+                coroutineContext.ensureActive()
+                val line = cleanLines[idx].trim()
+                idx++
+                if (line.isEmpty() || line.startsWith("#")) continue
+
+                // Support: for VAR in item1 item2 ...; do ... done
+                if (line.startsWith("for ") && line.contains(" in ")) {
+                    val varName = line.removePrefix("for ").substringBefore(" in ").trim()
+                    val listPartRaw = line.substringAfter(" in ").substringBefore(";").substringBefore(" do").trim()
+                    val expandedList = AdvancedShellParser.expandVariables(listPartRaw, envVars)
+                    val items = ShellPolicyGuard.tokenize(expandedList).take(40)
+                    val body = mutableListOf<String>()
+                    val inlineAfterDo = if (line.contains(" do ")) line.substringAfter(" do ").trim() else ""
+                    if (inlineAfterDo.isNotEmpty() && !inlineAfterDo.endsWith("done")) {
+                        body.add(inlineAfterDo)
+                    } else if (inlineAfterDo.endsWith("done")) {
+                        body.add(inlineAfterDo.removeSuffix("done").trim())
+                    } else {
+                        while (idx < cleanLines.size) {
+                            val bl = cleanLines[idx].trim()
+                            idx++
+                            if (bl == "done") break
+                            if (bl == "do") continue
+                            body.add(bl)
+                        }
+                    }
+                    for (item in items) {
+                        coroutineContext.ensureActive()
+                        envVars[varName] = item
+                        val loopRes = runShellScript(body, allowShizuku, sourceTag, emptyList(), depth + 1, onLine)
+                        if (loopRes.first.isNotBlank()) output.add(loopRes.first)
+                        if (loopRes.second == "EXIT" || loopRes.second == "RETURN") return loopRes
+                        if (loopRes.third) anyError = true
+                    }
+                    continue
+                }
+
+                // Support: if <cond>; then ... [else ...] fi
+                if (line.startsWith("if ")) {
+                    val condPart = line.removePrefix("if ").substringBefore(";").substringBefore(" then").trim()
+                    val thenLines = mutableListOf<String>()
+                    val elseLines = mutableListOf<String>()
+                    var inElse = false
+                    var nesting = 1
+                    while (idx < cleanLines.size && nesting > 0) {
+                        val bl = cleanLines[idx].trim()
+                        idx++
+                        when {
+                            bl == "then" -> {}
+                            bl.startsWith("if ") -> {
+                                nesting++
+                                if (inElse) elseLines.add(bl) else thenLines.add(bl)
+                            }
+                            bl == "fi" -> {
+                                nesting--
+                                if (nesting > 0) {
+                                    if (inElse) elseLines.add(bl) else thenLines.add(bl)
+                                }
+                            }
+                            bl == "else" && nesting == 1 -> inElse = true
+                            else -> if (inElse) elseLines.add(bl) else thenLines.add(bl)
+                        }
+                    }
+                    val condOk = evaluateShellCondition(condPart, allowShizuku, depth + 1)
+                    val branch = if (condOk) thenLines else elseLines
+                    if (branch.isNotEmpty()) {
+                        val brRes = runShellScript(branch, allowShizuku, sourceTag, emptyList(), depth + 1, onLine)
+                        if (brRes.first.isNotBlank()) output.add(brRes.first)
+                        if (brRes.second == "EXIT" || brRes.second == "RETURN") return brRes
+                        if (brRes.third) anyError = true
+                    }
+                    continue
+                }
+
+                val res = executeChain(line, allowShizuku, depth, onLine)
+                if (res.first.isNotBlank()) {
+                    output.add(res.first)
+                    res.first.lines().take(60).forEach { onLine(it) }
+                }
+                if (res.second == "EXIT" || res.second == "RETURN") {
+                    anyError = res.third
+                    break
+                }
+                if (res.third) {
+                    anyError = true
+                    break
+                }
             }
+        } finally {
+            savedArgs.forEach { (k, v) -> if (v == null) envVars.remove(k) else envVars[k] = v }
         }
         return Triple(output.joinToString("\n"), sourceTag, anyError)
     }
 
-    private fun executeCurl(args: List<String>): Triple<String, String, Boolean> {
-        val url = args.firstOrNull { !it.startsWith("-") } ?: return Triple("Uso: curl https://ejemplo.com", "UBUNTU", true)
-        if (!url.startsWith("https://", ignoreCase = true)) {
+    private suspend fun evaluateShellCondition(rawCond: String, allowShizuku: Boolean, depth: Int): Boolean {
+        val expanded = AdvancedShellParser.expandVariables(rawCond, envVars).trim()
+        val bracketed = when {
+            expanded.startsWith("[[") && expanded.endsWith("]]") -> expanded.removePrefix("[[").removeSuffix("]]").trim()
+            expanded.startsWith("[") && expanded.endsWith("]") -> expanded.removePrefix("[").removeSuffix("]").trim()
+            expanded.startsWith("test ") -> expanded.removePrefix("test ").trim()
+            else -> null
+        }
+        if (bracketed != null) {
+            val tokens = ShellPolicyGuard.tokenize(bracketed)
+            return when {
+                tokens.size == 2 && tokens[0] in setOf("-f", "-d", "-e") -> {
+                    val vp = resolveVirtualPath(tokens[1]) ?: return false
+                    when (vp) {
+                        is VPath.Local -> when (tokens[0]) {
+                            "-f" -> vp.file.isFile
+                            "-d" -> vp.file.isDirectory
+                            else -> vp.file.exists()
+                        }
+                        is VPath.Storage -> {
+                            val entry = storageMount.resolveEntry(vp.relPath) ?: return false
+                            when (tokens[0]) {
+                                "-f" -> !entry.isDirectory
+                                "-d" -> entry.isDirectory
+                                else -> true
+                            }
+                        }
+                    }
+                }
+                tokens.size == 2 && tokens[0] == "-n" -> tokens[1].isNotEmpty()
+                tokens.size == 2 && tokens[0] == "-z" -> tokens[1].isEmpty()
+                tokens.size == 3 -> {
+                    val (l, op, r) = Triple(tokens[0], tokens[1], tokens[2])
+                    val ln = l.toLongOrNull()
+                    val rn = r.toLongOrNull()
+                    when (op) {
+                        "=", "==" -> l == r
+                        "!=" -> l != r
+                        "-eq" -> ln != null && rn != null && ln == rn
+                        "-ne" -> ln != null && rn != null && ln != rn
+                        "-gt" -> ln != null && rn != null && ln > rn
+                        "-lt" -> ln != null && rn != null && ln < rn
+                        "-ge" -> ln != null && rn != null && ln >= rn
+                        "-le" -> ln != null && rn != null && ln <= rn
+                        else -> false
+                    }
+                }
+                tokens.size == 1 -> tokens[0].isNotEmpty()
+                else -> false
+            }
+        }
+        val res = executeChain(expanded, allowShizuku, depth, onLine = {})
+        return !res.third
+    }
+
+    private suspend fun executeCurl(args: List<String>): Triple<String, String, Boolean> {
+        var method = "GET"
+        var bodyData: String? = null
+        var outputFile: String? = null
+        var silent = false
+        val headers = mutableListOf<Pair<String, String>>()
+        var url: String? = null
+
+        var i = 0
+        while (i < args.size) {
+            val a = args[i]
+            when (a) {
+                "-X", "--request" -> {
+                    method = args.getOrNull(i + 1)?.uppercase(Locale.ROOT) ?: "GET"
+                    i += 2
+                }
+                "-d", "--data" -> {
+                    bodyData = args.getOrNull(i + 1).orEmpty()
+                    if (method == "GET") method = "POST"
+                    i += 2
+                }
+                "-H", "--header" -> {
+                    val rawH = args.getOrNull(i + 1).orEmpty()
+                    if (rawH.contains(':')) {
+                        headers.add(rawH.substringBefore(':').trim() to rawH.substringAfter(':').trim())
+                    }
+                    i += 2
+                }
+                "-o", "--output" -> {
+                    outputFile = args.getOrNull(i + 1)
+                    i += 2
+                }
+                "-s", "--silent" -> {
+                    silent = true
+                    i++
+                }
+                else -> {
+                    if (!a.startsWith("-") && url == null) url = a
+                    i++
+                }
+            }
+        }
+
+        val targetUrl = url ?: return Triple("Uso: curl [-X POST] [-H 'K: V'] [-d 'json'] [-o file] [-s] https://...", "UBUNTU", true)
+        if (!targetUrl.startsWith("https://", ignoreCase = true)) {
             return Triple("curl: solo se permiten URLs https:// por seguridad.", "UBUNTU · POLICY", true)
         }
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "CAPITAIN-UbuntuShell/2.0").get().build()
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                Triple("HTTP ${resp.code}\n${body.take(4000)}", "UBUNTU", !resp.isSuccessful)
+            val builder = Request.Builder().url(targetUrl).header("User-Agent", "CAPITAIN-UbuntuShell/2.4")
+            headers.forEach { (k, v) -> builder.header(k, v) }
+            val mediaType = headers.firstOrNull { it.first.equals("Content-Type", true) }?.second?.toMediaTypeOrNull()
+                ?: "application/json; charset=utf-8".toMediaTypeOrNull()
+            val req = when (method) {
+                "POST", "PUT", "PATCH" -> builder.method(method, (bodyData ?: "").toRequestBody(mediaType)).build()
+                "DELETE" -> builder.delete(bodyData?.toRequestBody(mediaType)).build()
+                else -> builder.get().build()
+            }
+            val call = httpClient.newCall(req)
+            val (code, ok, body) = executeCallCancellable(call)
+            if (outputFile != null) {
+                val vp = resolveVirtualPath(outputFile)
+                    ?: return@runCatching Triple("curl: ruta -o inválida: $outputFile", "UBUNTU · POLICY", true)
+                writeTextVirtual(vp, body.take(256_000), append = false).getOrElse {
+                    return@runCatching Triple("curl: no se pudo guardar '$outputFile': ${it.message}", sourceFor(vp), true)
+                }
+                val msg = if (silent) "" else "HTTP $code -> guardado en $outputFile (${body.length} chars)"
+                Triple(msg, sourceFor(vp), !ok)
+            } else {
+                val header = if (silent) "" else "HTTP $code\n"
+                Triple("${header}${body.take(64_000)}", "UBUNTU", !ok)
             }
         }.getOrElse { err -> Triple("curl: ${err.message ?: "error de red"}", "UBUNTU", true) }
     }
+
+    private suspend fun executeCallCancellable(call: Call): Triple<Int, Boolean, String> =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val body = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        if (cont.isActive) cont.resume(Triple(resp.code, resp.isSuccessful, body))
+                    }
+                }
+            })
+        }
 
     private fun handleAptCommand(args: List<String>): Triple<String, String, Boolean> {
         val sub = args.firstOrNull()?.lowercase().orEmpty()
@@ -1529,12 +1975,12 @@ class WorkspaceShellEngine(
 
     private fun buildHelpText(): String = buildString {
         appendLine("Ubuntu 24.04 LTS — Fuente única de terminal:")
-        appendLine("  Sintaxis:  cmd1 | cmd2   cmd1 && cmd2   cmd1 || cmd2   cmd1 ; cmd2   >  >>  \$VAR  alias")
+        appendLine("  Sintaxis:  |  &&  ||  ;  >  >>  <  2>&1  \$VAR  \$?  \$(cmd)  alias (.capitainrc)")
         appendLine("  Storage:   mount | umount | cd /mnt/storage | find /mnt/storage <txt> | grep <txt> /mnt/storage")
         appendLine("  Archivos:  cd | pwd | ls [-la] | ll | la | tree | touch | mkdir | cp | mv | rm | stat | du")
-        appendLine("  Scripts:   mkscript <nom.sh> <cmd1; cmd2> | chmod +x <arch> | sh <arch.sh> | source <arch.sh>")
-        appendLine("  Edición:   write | append | sed [-i] 's/viejo/nuevo/g' <arch> | cat | head | tail | wc | sort | uniq | cut | tr | rev | nl | seq")
-        appendLine("  Sistema:   neofetch | ubuntu | apt list | apt install <pkg> | sysinfo | motd | curl https://...")
+        appendLine("  Scripts:   mkscript | chmod +x | sh <arch.sh> [args] | if/else/fi | for/in/do/done | exit")
+        appendLine("  Edición:   write | append | tee [-a] | diff | xargs | sed [-i] | cat | head | tail | wc | sort | uniq | cut | tr | rev | nl | seq")
+        appendLine("  Red/Sys:   curl [-X|-d|-H|-o|-s] https://... | neofetch | ubuntu | apt list | sysinfo | motd")
         appendLine("  Datos:     calc | json | csv | hash | base64 enc|dec | zip | unzip | playbooks | history")
         appendLine("  Android:   df -h | free -m | ps | dumpsys battery | getprop | ip addr | logcat -d -t 25 (vía Shizuku)")
     }.trim()

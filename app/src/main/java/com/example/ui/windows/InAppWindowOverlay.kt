@@ -59,6 +59,8 @@ import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloseFullscreen
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.OpenInNew
@@ -68,6 +70,7 @@ import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.SmartDisplay
+import androidx.compose.material.icons.outlined.ViewStream
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -105,6 +108,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.ui.theme.CrimsonRisk
 import com.example.ui.theme.CyanDeepContainer
 import com.example.ui.theme.CyanPresence
 import com.example.ui.theme.ObsidianElevated
@@ -462,6 +466,12 @@ private class ClippedWebHost(
 fun InAppWindowOverlay(
     windows: List<FloatingWindowState>,
     adBlockEnabled: Boolean = true,
+    isTiledMode: Boolean = false,
+    splitX: Float = 0.5f,
+    splitY: Float = 0.5f,
+    onSplitChange: (Float, Float) -> Unit = { _, _ -> },
+    onToggleTileMode: () -> Unit = {},
+    onClearAll: () -> Unit = {},
     onBringToFront: (String) -> Unit,
     onMoveWindow: (String, Float, Float) -> Unit,
     onResizeWindow: (String, Float, Float) -> Unit,
@@ -528,10 +538,119 @@ fun InAppWindowOverlay(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val density = LocalDensity.current
         val containerWidthDp = maxWidth.value
         val containerHeightDp = maxHeight.value
-        val visibleWindows = windows.filter { !it.isMinimized }.sortedBy { it.zIndex }
-        val minimizedWindows = windows.filter { it.isMinimized }
+        val allVisible = windows.filter { !it.isMinimized }
+        val anyMaximized = allVisible.any { it.isMaximized }
+        val effectiveTiled = isTiledMode && !anyMaximized
+        val visibleWindows = if (effectiveTiled) {
+            allVisible.take(4).sortedBy { it.zIndex }
+        } else {
+            allVisible.sortedBy { it.zIndex }
+        }
+        val tiledOrdered = if (effectiveTiled) allVisible.take(4) else emptyList()
+        val overflowMinimized = if (effectiveTiled && allVisible.size > 4) allVisible.drop(4) else emptyList()
+        val minimizedWindows = windows.filter { it.isMinimized } + overflowMinimized
+
+        val topInsetDp = 58f
+        val bottomInsetDp = if (minimizedWindows.isNotEmpty()) 112f else 66f
+        val gapDp = 6f
+        val sideInsetDp = 6f
+        val areaW = (containerWidthDp - sideInsetDp * 2f).coerceAtLeast(160f)
+        val areaH = (containerHeightDp - topInsetDp - bottomInsetDp).coerceAtLeast(160f)
+
+        var liveSplitX by remember(splitX) { mutableFloatStateOf(splitX.coerceIn(WindowLayoutSolver.MIN_SPLIT, WindowLayoutSolver.MAX_SPLIT)) }
+        var liveSplitY by remember(splitY) { mutableFloatStateOf(splitY.coerceIn(WindowLayoutSolver.MIN_SPLIT, WindowLayoutSolver.MAX_SPLIT)) }
+
+        val tiledRects = if (effectiveTiled) {
+            WindowLayoutSolver.computeTiledRects(
+                count = tiledOrdered.size,
+                containerWidthDp = containerWidthDp,
+                containerHeightDp = containerHeightDp,
+                topInsetDp = topInsetDp,
+                bottomInsetDp = bottomInsetDp,
+                sideInsetDp = sideInsetDp,
+                gapDp = gapDp,
+                splitX = liveSplitX,
+                splitY = liveSplitY
+            )
+        } else {
+            emptyList()
+        }
+        val tiledRectMap = if (effectiveTiled) {
+            tiledOrdered.mapIndexedNotNull { idx, w -> tiledRects.getOrNull(idx)?.let { w.id to it } }.toMap()
+        } else {
+            emptyMap()
+        }
+
+        // Top floating control strip: Mosaico 4x toggle + Limpiar todo
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 6.dp, start = 10.dp, end = 10.dp)
+                .fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Surface(
+                onClick = onToggleTileMode,
+                shape = RoundedCornerShape(50),
+                color = if (isTiledMode) CyanDeepContainer.copy(alpha = 0.94f) else ObsidianSurface.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, if (isTiledMode) CyanPresence else ObsidianOutline),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("windows_tile_mode_toggle")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isTiledMode) Icons.Outlined.GridView else Icons.Outlined.ViewStream,
+                        contentDescription = "Alternar mosaico sin solapes",
+                        tint = CyanPresence,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (isTiledMode) "Mosaico (${tiledOrdered.size}/4)" else "Mosaico (${allVisible.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TitaniumPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onClearAll,
+                shape = RoundedCornerShape(50),
+                color = ObsidianSurface.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, CrimsonRisk.copy(alpha = 0.72f)),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("windows_clear_all_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteSweep,
+                        contentDescription = "Limpiar todas las ventanas y reportes",
+                        tint = CrimsonRisk,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Limpiar todo",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TitaniumPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
 
         visibleWindows.forEach { win ->
             key(win.id) {
@@ -588,6 +707,7 @@ fun InAppWindowOverlay(
                     progress = progress,
                     isTop = isTop,
                     hasError = hasCrashed,
+                    forcedRect = tiledRectMap[win.id],
                     containerWidthDp = containerWidthDp,
                     containerHeightDp = containerHeightDp,
                     webView = webView,
@@ -615,6 +735,100 @@ fun InAppWindowOverlay(
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))) }
                     }
                 )
+            }
+        }
+
+        // Interactive draggable splitters for strictly non-overlapping live resizing (2, 3, 4 panes)
+        if (effectiveTiled && tiledOrdered.size >= 2) {
+            val showHorizontalDivider = tiledOrdered.size >= 3 || (tiledOrdered.size == 2 && containerWidthDp < 640f)
+            val showVerticalDivider = tiledOrdered.size >= 3 || (tiledOrdered.size == 2 && containerWidthDp >= 640f)
+
+            if (showHorizontalDivider) {
+                val topH = ((areaH - gapDp) * liveSplitY).coerceAtLeast(100f)
+                val dividerCenterY = topInsetDp + topH + gapDp / 2f
+                val handleH = 48f
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                with(density) { sideInsetDp.dp.toPx() }.roundToInt(),
+                                with(density) { (dividerCenterY - handleH / 2f).dp.toPx() }.roundToInt()
+                            )
+                        }
+                        .width(areaW.dp)
+                        .height(handleH.dp)
+                        .pointerInput(areaH, gapDp) {
+                            detectDragGestures(
+                                onDragEnd = { onSplitChange(liveSplitX, liveSplitY) },
+                                onDragCancel = { onSplitChange(liveSplitX, liveSplitY) },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val deltaRatio = (dragAmount.y / density.density) / (areaH - gapDp).coerceAtLeast(100f)
+                                    liveSplitY = (liveSplitY + deltaRatio).coerceIn(WindowLayoutSolver.MIN_SPLIT, WindowLayoutSolver.MAX_SPLIT)
+                                }
+                            )
+                        }
+                        .testTag("tile_splitter_horizontal"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(64.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(CyanPresence.copy(alpha = 0.85f))
+                    )
+                }
+            }
+
+            if (showVerticalDivider) {
+                val leftW = ((areaW - gapDp) * liveSplitX).coerceAtLeast(100f)
+                val dividerCenterX = sideInsetDp + leftW + gapDp / 2f
+                val handleW = 48f
+                val startY = if (tiledOrdered.size == 3) {
+                    val topH = ((areaH - gapDp) * liveSplitY).coerceAtLeast(100f)
+                    topInsetDp + topH + gapDp
+                } else {
+                    topInsetDp
+                }
+                val divH = if (tiledOrdered.size == 3) {
+                    val topH = ((areaH - gapDp) * liveSplitY).coerceAtLeast(100f)
+                    (areaH - gapDp - topH).coerceAtLeast(100f)
+                } else {
+                    areaH
+                }
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                with(density) { (dividerCenterX - handleW / 2f).dp.toPx() }.roundToInt(),
+                                with(density) { startY.dp.toPx() }.roundToInt()
+                            )
+                        }
+                        .width(handleW.dp)
+                        .height(divH.dp)
+                        .pointerInput(areaW, gapDp) {
+                            detectDragGestures(
+                                onDragEnd = { onSplitChange(liveSplitX, liveSplitY) },
+                                onDragCancel = { onSplitChange(liveSplitX, liveSplitY) },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val deltaRatio = (dragAmount.x / density.density) / (areaW - gapDp).coerceAtLeast(100f)
+                                    liveSplitX = (liveSplitX + deltaRatio).coerceIn(WindowLayoutSolver.MIN_SPLIT, WindowLayoutSolver.MAX_SPLIT)
+                                }
+                            )
+                        }
+                        .testTag("tile_splitter_vertical"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(CyanPresence.copy(alpha = 0.85f))
+                    )
+                }
             }
         }
 
@@ -713,6 +927,7 @@ private fun FloatingDesktopWindow(
     progress: Int,
     isTop: Boolean,
     hasError: Boolean,
+    forcedRect: WindowGridRect? = null,
     containerWidthDp: Float,
     containerHeightDp: Float,
     webView: WebView?,
@@ -728,8 +943,9 @@ private fun FloatingDesktopWindow(
     onOpenExternal: () -> Unit
 ) {
     val density = LocalDensity.current
-    val minW = 240f
-    val minH = 200f
+    val isTiledPane = forcedRect != null
+    val minW = if (isTiledPane) 100f else 180f
+    val minH = if (isTiledPane) 100f else 160f
     val maxW = (containerWidthDp - 12f).coerceAtLeast(minW)
     val maxH = (containerHeightDp - 78f).coerceAtLeast(minH)
 
@@ -746,7 +962,7 @@ private fun FloatingDesktopWindow(
     val resolvedInitialW = if (window.widthDp > 0f) window.widthDp else autoW
     val resolvedInitialH = if (window.heightDp > 0f) window.heightDp else autoH
     val resolvedInitialX = if (window.widthDp > 0f) window.xDp else ((containerWidthDp - resolvedInitialW) / 2f).coerceAtLeast(6f)
-    val resolvedInitialY = if (window.heightDp > 0f) window.yDp else 54f
+    val resolvedInitialY = if (window.heightDp > 0f) window.yDp else 58f
 
     var liveX by remember(window.id, window.xDp, window.widthDp) { mutableFloatStateOf(resolvedInitialX) }
     var liveY by remember(window.id, window.yDp, window.heightDp) { mutableFloatStateOf(resolvedInitialY) }
@@ -757,14 +973,31 @@ private fun FloatingDesktopWindow(
     var resizeTrigger by remember(window.id) { mutableIntStateOf(0) }
     var isResizing by remember(window.id) { mutableStateOf(false) }
 
-    val effW = if (window.isMaximized) (containerWidthDp - 12f).coerceAtLeast(minW) else liveW.coerceIn(minW, maxW)
-    val effH = if (window.isMaximized) (containerHeightDp - 86f).coerceAtLeast(minH) else liveH.coerceIn(minH, maxH)
-    val effX = if (window.isMaximized) 6f else liveX.coerceIn(6f, (containerWidthDp - effW - 6f).coerceAtLeast(6f))
-    val effY = if (window.isMaximized) 10f else liveY.coerceIn(8f, (containerHeightDp - effH - 68f).coerceAtLeast(8f))
+    val effW = when {
+        window.isMaximized -> (containerWidthDp - 12f).coerceAtLeast(minW)
+        forcedRect != null -> forcedRect.widthDp
+        else -> liveW.coerceIn(minW, maxW)
+    }
+    val effH = when {
+        window.isMaximized -> (containerHeightDp - 120f).coerceAtLeast(minH)
+        forcedRect != null -> forcedRect.heightDp
+        else -> liveH.coerceIn(minH, maxH)
+    }
+    val effX = when {
+        window.isMaximized -> 6f
+        forcedRect != null -> forcedRect.xDp
+        else -> liveX.coerceIn(6f, (containerWidthDp - effW - 6f).coerceAtLeast(6f))
+    }
+    val effY = when {
+        window.isMaximized -> 58f
+        forcedRect != null -> forcedRect.yDp
+        else -> liveY.coerceIn(56f, (containerHeightDp - effH - 68f).coerceAtLeast(56f))
+    }
+    val isNarrowPane = effW < 250f
 
     val xPx = with(density) { effX.dp.toPx() }
     val yPx = with(density) { effY.dp.toPx() }
-    val cornerDp = if (window.isMaximized) 16.dp else 18.dp
+    val cornerDp = if (window.isMaximized) 16.dp else if (isTiledPane) 14.dp else 18.dp
     val cornerPx = with(density) { cornerDp.toPx() }
     val windowShape = RoundedCornerShape(cornerDp)
     val borderColor = if (isTop) CyanPresence.copy(alpha = 0.92f) else ObsidianOutline
@@ -806,8 +1039,8 @@ private fun FloatingDesktopWindow(
                         .fillMaxWidth()
                         .height(48.dp)
                         .background(if (isTop) ObsidianElevated.copy(alpha = 0.96f) else ObsidianSurface.copy(alpha = 0.94f))
-                        .pointerInput(window.id, window.isMaximized, containerWidthDp, containerHeightDp) {
-                            if (window.isMaximized) return@pointerInput
+                        .pointerInput(window.id, window.isMaximized, isTiledPane, containerWidthDp, containerHeightDp) {
+                            if (window.isMaximized || isTiledPane) return@pointerInput
                             detectDragGestures(
                                 onDragStart = { onFocus() },
                                 onDragEnd = { onMove(liveX, liveY) },
@@ -816,7 +1049,7 @@ private fun FloatingDesktopWindow(
                                     val dxDp = dragAmount.x / density.density
                                     val dyDp = dragAmount.y / density.density
                                     liveX = (liveX + dxDp).coerceIn(6f, (containerWidthDp - effW - 6f).coerceAtLeast(6f))
-                                    liveY = (liveY + dyDp).coerceIn(8f, (containerHeightDp - effH - 68f).coerceAtLeast(8f))
+                                    liveY = (liveY + dyDp).coerceIn(56f, (containerHeightDp - effH - 68f).coerceAtLeast(56f))
                                 }
                             )
                         }
@@ -846,7 +1079,7 @@ private fun FloatingDesktopWindow(
                                 showAddressBar = !showAddressBar
                             }
                     )
-                    if (window.kind == InAppWindowKind.YOUTUBE) {
+                    if (window.kind == InAppWindowKind.YOUTUBE && !isNarrowPane) {
                         IconButton(
                             onClick = {
                                 onFocus()
@@ -871,32 +1104,36 @@ private fun FloatingDesktopWindow(
                             )
                         }
                     }
-                    IconButton(onClick = { onFocus(); if (webView?.canGoBack() == true) webView.goBack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás", tint = TitaniumSecondary, modifier = Modifier.size(18.dp))
-                    }
-                    IconButton(
-                        onClick = {
-                            onFocus()
-                            if (window.isMaximized) {
-                                onMaximize()
-                            } else {
-                                val nextPreset = when {
-                                    effH < maxH * 0.48f -> (maxW * 0.94f) to (maxH * 0.56f)
-                                    effH < maxH * 0.72f -> maxW to (maxH * 0.80f)
-                                    else -> (maxW * 0.78f).coerceAtLeast(minW) to (maxH * 0.34f).coerceAtLeast(minH)
-                                }
-                                liveW = nextPreset.first.coerceIn(minW, maxW)
-                                liveH = nextPreset.second.coerceIn(minH, maxH)
-                                onResize(liveW, liveH)
-                                resizeTrigger++
+                    if (!isNarrowPane) {
+                        IconButton(onClick = { onFocus(); if (webView?.canGoBack() == true) webView.goBack() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás", tint = TitaniumSecondary, modifier = Modifier.size(18.dp))
+                        }
+                        if (!isTiledPane) {
+                            IconButton(
+                                onClick = {
+                                    onFocus()
+                                    if (window.isMaximized) {
+                                        onMaximize()
+                                    } else {
+                                        val nextPreset = when {
+                                            effH < maxH * 0.48f -> (maxW * 0.94f) to (maxH * 0.56f)
+                                            effH < maxH * 0.72f -> maxW to (maxH * 0.80f)
+                                            else -> (maxW * 0.78f).coerceAtLeast(minW) to (maxH * 0.34f).coerceAtLeast(minH)
+                                        }
+                                        liveW = nextPreset.first.coerceIn(minW, maxW)
+                                        liveH = nextPreset.second.coerceIn(minH, maxH)
+                                        onResize(liveW, liveH)
+                                        resizeTrigger++
+                                    }
+                                },
+                                modifier = Modifier.testTag("window_cycle_size_${window.id}")
+                            ) {
+                                Icon(Icons.Outlined.AspectRatio, contentDescription = "Cambiar tamaño", tint = CyanPresence, modifier = Modifier.size(17.dp))
                             }
-                        },
-                        modifier = Modifier.testTag("window_cycle_size_${window.id}")
-                    ) {
-                        Icon(Icons.Outlined.AspectRatio, contentDescription = "Cambiar tamaño", tint = CyanPresence, modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(onClick = onMinimize) {
-                        Icon(Icons.Outlined.Remove, contentDescription = "Minimizar", tint = TitaniumSecondary, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = onMinimize) {
+                            Icon(Icons.Outlined.Remove, contentDescription = "Minimizar", tint = TitaniumSecondary, modifier = Modifier.size(18.dp))
+                        }
                     }
                     IconButton(onClick = {
                         onMaximize()
@@ -1041,7 +1278,7 @@ private fun FloatingDesktopWindow(
                     }
                 }
 
-                if (!window.isMaximized) {
+                if (!window.isMaximized && !isTiledPane) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1109,7 +1346,7 @@ private fun FloatingDesktopWindow(
                     .border(if (isResizing) 2.2.dp else borderWidth, if (isResizing) CyanPresence else borderColor, windowShape)
             )
 
-            if (!window.isMaximized) {
+            if (!window.isMaximized && !isTiledPane) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)

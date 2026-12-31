@@ -238,7 +238,16 @@ private class CapitainVoiceInteractionSession(
                     override fun onError(error: Int) {
                         isListening = false
                         listenBtn?.text = "Escuchar"
-                        statusText?.text = "Listo para escuchar"
+                        statusText?.text = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH -> "No entendí la frase, intenta de nuevo"
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Sin voz detectada · toca Escuchar"
+                            SpeechRecognizer.ERROR_AUDIO -> "Error de micrófono"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Falta permiso de micrófono"
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Sin conexión para voz"
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Reconocedor ocupado, reintenta"
+                            SpeechRecognizer.ERROR_CLIENT -> "Escucha cancelada"
+                            else -> "Error de voz ($error)"
+                        }
                     }
 
                     override fun onResults(results: Bundle?) {
@@ -274,7 +283,8 @@ private class CapitainVoiceInteractionSession(
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.forLanguageTag("es-419").toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "es-419")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }

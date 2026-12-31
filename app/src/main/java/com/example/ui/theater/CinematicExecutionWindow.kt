@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -115,6 +117,7 @@ fun CinematicExecutionWindow(
     onDeny: () -> Unit,
     onDismiss: () -> Unit,
     onOpenTerminal: () -> Unit,
+    onCancel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accentColor = when (state.status) {
@@ -151,6 +154,11 @@ fun CinematicExecutionWindow(
 
     val outerShape = RoundedCornerShape(22.dp)
     val contentScroll = rememberScrollState()
+    LaunchedEffect(state.outputLines.size) {
+        if (state.outputLines.isNotEmpty()) {
+            contentScroll.animateScrollTo(contentScroll.maxValue)
+        }
+    }
 
     AnimatedVisibility(
         visible = true,
@@ -564,20 +572,44 @@ fun CinematicExecutionWindow(
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Shield,
-                                    contentDescription = null,
-                                    tint = CyanPresence,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Ejecutando proceso autorizado en Ubuntu...",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = CyanPresence
-                                )
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Shield,
+                                        contentDescription = null,
+                                        tint = CyanPresence,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Ejecutando en vivo...",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = CyanPresence,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onCancel,
+                                    border = BorderStroke(1.dp, CrimsonRisk.copy(alpha = 0.85f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonRisk),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("agent_exec_stop_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Stop,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Detener", maxLines = 1)
+                                }
                             }
                         }
 

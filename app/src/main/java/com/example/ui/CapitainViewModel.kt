@@ -140,6 +140,9 @@ data class CapitainUiState(
     val diagnosticJson: String? = null,
     val voiceServiceRunning: Boolean = false,
     val floatingWindows: List<FloatingWindowState> = emptyList(),
+    val tiledWindowsMode: Boolean = false,
+    val tileSplitX: Float = 0.5f,
+    val tileSplitY: Float = 0.5f,
     val settings: SystemSettingsSnapshot = SystemSettingsSnapshot(),
     val weather: WeatherReport? = null,
     val weatherLoading: Boolean = false,
@@ -629,6 +632,10 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     speakReply(reply, actor)
                     return@launch
                 }
+                is DeterministicMatch.ClearAllOverlaysRequest -> {
+                    clearAllOverlays(actor)
+                    return@launch
+                }
                 is DeterministicMatch.WindowCommand -> {
                     handleWindowCommand(localMatch.action, localMatch.targetHint)
                     return@launch
@@ -766,8 +773,52 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             var activeModel = tokenStore.getActiveModel()
             var finalText = ""
             var silenceVoiceAfterTool = false
+            val allowStreamVoice = !needsAura && actor != "SILENT"
+            val sentenceBuf = StringBuilder()
+            var streamVoiceStarted = false
+            var streamSentencesEmitted = 0
+
+            fun flushCompletedSentences(forceAll: Boolean = false) {
+                if (!allowStreamVoice || silenceVoiceAfterTool) return
+                while (true) {
+                    val textNow = sentenceBuf.toString()
+                    val boundaryIdx = if (forceAll) {
+                        if (textNow.isNotBlank()) textNow.length - 1 else -1
+                    } else {
+                        var found = -1
+                        for (i in textNow.indices) {
+                            val ch = textNow[i]
+                            if ((ch == '.' || ch == '!' || ch == '?' || ch == '\n') && i >= 18) {
+                                val nextOk = i == textNow.lastIndex || textNow[i + 1].isWhitespace()
+                                if (nextOk) {
+                                    found = i
+                                    break
+                                }
+                            }
+                        }
+                        found
+                    }
+                    if (boundaryIdx < 0) break
+                    val sentence = textNow.substring(0, boundaryIdx + 1).trim()
+                    sentenceBuf.delete(0, boundaryIdx + 1)
+                    if (sentence.length >= 6 && !sentence.startsWith("{") && !sentence.startsWith("```")) {
+                        if (!streamVoiceStarted) {
+                            streamVoiceStarted = true
+                            val continuous = actor == "VOICE" && _uiState.value.settings.continuousLoop
+                            voice.beginStreamSpeech {
+                                if (continuous && _uiState.value.activeReport == null && _uiState.value.pendingConfirmation == null) {
+                                    onExternalVoiceTrigger?.invoke()
+                                }
+                            }
+                        }
+                        streamSentencesEmitted++
+                        voice.enqueueStreamSentence(sentence)
+                    }
+                }
+            }
 
             for (round in 0 until 5) {
+                sentenceBuf.clear()
                 val outcome = openRouter.completeWithFailover(
                     token = token,
                     messages = messages,
@@ -775,10 +826,15 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     preferredModel = _uiState.value.settings.preferredModel,
                     onStreamDelta = { delta ->
                         _uiState.value = _uiState.value.copy(streamingDraft = _uiState.value.streamingDraft + delta)
+                        if (allowStreamVoice && round == 0 && !silenceVoiceAfterTool) {
+                            sentenceBuf.append(delta)
+                            flushCompletedSentences(forceAll = false)
+                        }
                     }
                 )
                 when (outcome) {
                     is OpenRouterOutcome.Failure -> {
+                        if (streamVoiceStarted) voice.stopSpeaking()
                         cancelProgressNarration()
                         applyDynamicMood(input = input, isError = true)
                         finishAura(AuraPhase.ERROR, if (outcome.isTokenInvalid) "Token inválido" else "Pool en pausa")
@@ -806,7 +862,16 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                         )
                         if (completion.toolCalls.isEmpty()) {
                             finalText = completion.text
+                            if (streamVoiceStarted) {
+                                flushCompletedSentences(forceAll = true)
+                                voice.endStreamSpeech()
+                            }
                             break
+                        }
+                        if (streamVoiceStarted) {
+                            voice.stopSpeaking()
+                            streamVoiceStarted = false
+                            streamSentencesEmitted = 0
                         }
                         val assistantMsg = JSONObject()
                             .put("role", "assistant")
@@ -945,7 +1010,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             _uiState.value = _uiState.value.copy(streamingDraft = "", presenceMode = PresenceMode.IDLE)
             if (silenceVoiceAfterTool) {
                 silenceAllVoiceForLaunchOrPlayback()
-            } else if (!openedReport) {
+            } else if (!openedReport && streamSentencesEmitted == 0) {
                 speakReply(finalText, actor)
             }
         }
@@ -1034,16 +1099,25 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         }
         when (action) {
             "close_all" -> {
-                _uiState.value = _uiState.value.copy(floatingWindows = emptyList())
+                _uiState.value = _uiState.value.copy(
+                    floatingWindows = emptyList(),
+                    tiledWindowsMode = false
+                )
                 voice.clearMediaSilence()
-                speakReply("Ventanas cerradas, jefe.")
+                speakReply("Ventanas cerradas.")
             }
             "tile" -> {
-                val tiled = list.take(2).mapIndexed { idx, w ->
-                    w.copy(isMinimized = false, isMaximized = false, xDp = 12f, yDp = if (idx == 0) 64f else 330f, widthDp = 340f, heightDp = 250f)
+                val tiled = list.mapIndexed { idx, w ->
+                    w.copy(isMinimized = idx >= 4, isMaximized = false)
                 }
-                _uiState.value = _uiState.value.copy(floatingWindows = tiled + list.drop(2))
-                speakReply("Ventanas organizadas en mosaico, jefe.")
+                _uiState.value = _uiState.value.copy(
+                    floatingWindows = tiled,
+                    tiledWindowsMode = true,
+                    tileSplitX = 0.5f,
+                    tileSplitY = 0.5f
+                )
+                val shown = tiled.count { !it.isMinimized }
+                speakReply("Organizado en mosaico de $shown ${if (shown == 1) "pantalla" else "pantallas"} sin solapes.")
             }
             else -> {
                 val hint = targetHint.trim()
@@ -1325,33 +1399,38 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         val lowerPrompt = Normalizer.normalize(prompt.lowercase(Locale.ROOT), Normalizer.Form.NFD)
             .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
 
-        val scriptBody = buildString {
-            appendLine("#!/usr/bin/env bash")
-            appendLine("# Generado por C.A.P.I.T.A.I.N. · Ubuntu 24.04")
-            appendLine("# Solicitud: ${prompt.take(90)}")
-            appendLine("echo \"=== C.A.P.I.T.A.I.N. · EJECUCION INICIADA ===\"")
-            appendLine("date")
-            when {
-                lowerPrompt.contains("almacen") || lowerPrompt.contains("storage") || lowerPrompt.contains("archivo") || lowerPrompt.contains("busca") -> {
-                    appendLine("echo \"--- Inspeccionando workspace y storage ---\"")
-                    appendLine("ls -la")
-                    appendLine("tree")
-                    appendLine("du")
+        val aiGeneratedScript = tryGenerateScriptWithAi(prompt)
+        val scriptBody = if (!aiGeneratedScript.isNullOrBlank()) {
+            aiGeneratedScript
+        } else {
+            buildString {
+                appendLine("#!/usr/bin/env bash")
+                appendLine("# Generado por C.A.P.I.T.A.I.N. · Ubuntu 24.04 (plantilla local)")
+                appendLine("# Solicitud: ${prompt.take(90)}")
+                appendLine("echo \"=== C.A.P.I.T.A.I.N. · EJECUCION INICIADA ===\"")
+                appendLine("date")
+                when {
+                    lowerPrompt.contains("almacen") || lowerPrompt.contains("storage") || lowerPrompt.contains("archivo") || lowerPrompt.contains("busca") -> {
+                        appendLine("echo \"--- Inspeccionando workspace y storage ---\"")
+                        appendLine("ls -la")
+                        appendLine("tree")
+                        appendLine("du")
+                    }
+                    lowerPrompt.contains("sistema") || lowerPrompt.contains("memoria") || lowerPrompt.contains("ram") || lowerPrompt.contains("info") -> {
+                        appendLine("echo \"--- Diagnostico del sistema ---\"")
+                        appendLine("neofetch")
+                        appendLine("sysinfo")
+                        appendLine("du")
+                    }
+                    else -> {
+                        appendLine("echo \"--- Entorno Ubuntu 24.04 ---\"")
+                        appendLine("pwd")
+                        appendLine("ls -la")
+                        appendLine("sysinfo")
+                    }
                 }
-                lowerPrompt.contains("sistema") || lowerPrompt.contains("memoria") || lowerPrompt.contains("ram") || lowerPrompt.contains("info") -> {
-                    appendLine("echo \"--- Diagnostico del sistema ---\"")
-                    appendLine("neofetch")
-                    appendLine("sysinfo")
-                    appendLine("du")
-                }
-                else -> {
-                    appendLine("echo \"--- Entorno Ubuntu 24.04 ---\"")
-                    appendLine("pwd")
-                    appendLine("ls -la")
-                    appendLine("sysinfo")
-                }
+                appendLine("echo \"[OK] Script finalizado correctamente.\"")
             }
-            appendLine("echo \"[OK] Script finalizado correctamente.\"")
         }
 
         val writeRes = shell.writeFile(scriptPath, scriptBody, append = false)
@@ -1446,6 +1525,39 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    private var agentExecJob: Job? = null
+
+    private suspend fun tryGenerateScriptWithAi(prompt: String): String? {
+        if (_uiState.value.settings.strictLocalOnly) return null
+        val token = tokenStore.getToken() ?: return null
+        if (token.isBlank()) return null
+        val sysMsg = """
+            Eres el generador de scripts bash de C.A.P.I.T.A.I.N. (Ubuntu 24.04 userland integrado en Android).
+            Comandos disponibles: echo, date, pwd, ls, ll, tree, cat, write, append, mkdir, touch, cp, mv, rm, find, grep, head, tail, wc, stat, du, sort, uniq, cut, tr, rev, sed, seq, nl, tee, diff, xargs, curl (solo https://, soporta -X -d -H -o -s), calc, json, csv, hash, base64, zip, unzip, sysinfo, neofetch, ubuntu, playbooks, if/else/fi, for/in/do/done, export, exit, variables ${'$'}VAR y ${'$'}(cmd).
+            Devuelve SOLO el código del script bash ejecutable (sin bloques markdown ``` ni explicaciones). Comienza con #!/usr/bin/env bash.
+            Prohibido usar sudo, su, rm -rf /, mkfs, dd, reboot, shutdown, chmod fuera del workspace.
+        """.trimIndent()
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", sysMsg))
+            .put(JSONObject().put("role", "user").put("content", prompt))
+        val outcome = openRouter.completeWithFailover(
+            token = token,
+            messages = messages,
+            tools = null,
+            preferredModel = _uiState.value.settings.preferredModel
+        )
+        if (outcome !is OpenRouterOutcome.Success) return null
+        var cleaned = outcome.result.text.trim()
+            .removePrefix("```bash").removePrefix("```sh").removePrefix("```")
+            .removeSuffix("```").trim()
+        if (cleaned.isBlank()) return null
+        val lower = cleaned.lowercase(Locale.ROOT)
+        val forbidden = listOf("rm -rf /", "mkfs", "dd if=", "reboot", "shutdown", "sudo ", "su -")
+        if (forbidden.any { lower.contains(it) }) return null
+        if (!cleaned.startsWith("#!")) cleaned = "#!/usr/bin/env bash\n$cleaned"
+        return "$cleaned\n"
+    }
+
     fun authorizePendingExecution(actor: String = "UI") {
         val cmd = pendingAgentCommand ?: return
         val scriptPath = pendingAgentScriptPath
@@ -1453,8 +1565,32 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         val effectiveActor = if (actor == "UI") pendingAgentActor else actor
         pendingAgentCommand = null
         pendingAgentScriptPath = null
-        viewModelScope.launch {
+        agentExecJob?.cancel()
+        agentExecJob = viewModelScope.launch {
             executeInCinematicWindow(cmd, scriptPath, scriptContent, effectiveActor)
+        }
+    }
+
+    fun cancelPendingOrRunningExecution() {
+        val job = agentExecJob
+        agentExecJob = null
+        if (job != null && job.isActive) {
+            job.cancel()
+        }
+        val current = _uiState.value.agentExecutionWindow ?: return
+        if (current.status == AgentExecStatus.RUNNING) {
+            _uiState.value = _uiState.value.copy(
+                agentExecutionWindow = current.copy(
+                    title = "Ejecución detenida",
+                    subtitle = "Proceso cancelado en vivo.",
+                    outputLines = (current.outputLines + "[!] Detenido por el usuario.").takeLast(160),
+                    status = AgentExecStatus.DENIED,
+                    riskLabel = "DETENIDO"
+                )
+            )
+            speakReply("Ejecución detenida.")
+        } else if (current.status == AgentExecStatus.AWAITING_AUTH) {
+            denyPendingExecution("UI")
         }
     }
 
@@ -1471,6 +1607,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             add(ExecutionLayerStep("Ejecutar", active = true))
             add(ExecutionLayerStep("Salida"))
         }
+        val liveLines = mutableListOf("[OK] Acceso autorizado.", "Iniciando: $command")
         _uiState.value = _uiState.value.copy(
             agentExecutionWindow = AgentExecutionWindowState(
                 id = execId,
@@ -1479,15 +1616,32 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 commandPreview = command,
                 scriptPath = scriptPath,
                 scriptContent = scriptContent,
-                outputLines = listOf("[OK] Acceso autorizado por el jefe.", "Iniciando: $command"),
+                outputLines = liveLines.toList(),
                 status = AgentExecStatus.RUNNING,
                 riskLabel = "AUTORIZADO",
                 sourceTag = _uiState.value.agentExecutionWindow?.sourceTag ?: "UBUNTU",
                 layers = runLayers
             )
         )
-        // Execute directly with allowShizuku = true once authorized by user (no Settings trip!)
-        val entry = shell.executeCommand(command, allowShizuku = true, recordHistory = true)
+        // Execute directly with allowShizuku = true and live streaming lines
+        val entry = shell.executeCommand(
+            rawCommand = command,
+            allowShizuku = true,
+            recordHistory = true,
+            onLine = { line ->
+                synchronized(liveLines) {
+                    liveLines.add(line)
+                    if (liveLines.size > 160) liveLines.removeAt(0)
+                    val snapshot = liveLines.toList()
+                    val cur = _uiState.value.agentExecutionWindow
+                    if (cur != null && cur.id == execId && cur.status == AgentExecStatus.RUNNING) {
+                        _uiState.value = _uiState.value.copy(
+                            agentExecutionWindow = cur.copy(outputLines = snapshot)
+                        )
+                    }
+                }
+            }
+        )
         val mergedTerminal = (_uiState.value.terminalEntries + entry).takeLast(80)
         val rawLines = entry.output.lines().ifEmpty { listOf("(Sin salida)") }
         val finalLayers = buildList {
@@ -1516,9 +1670,9 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         repository.appendAudit(actor, "agent_ubuntu_exec", command, "ubuntu-agent", entry.source, if (entry.isError) "ERROR" else "OK", entry.output.take(180))
         refreshShellWorkspace(_uiState.value.workspaceDir)
         val voiceSummary = if (entry.isError) {
-            "Hubo un error al ejecutarlo, jefe."
+            "Hubo un error al ejecutarlo."
         } else {
-            "Acceso autorizado. Ejecución completada, jefe."
+            "Listo, ejecución completada."
         }
         speakReply(voiceSummary, actor)
     }
@@ -1547,10 +1701,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.appendAudit(actor, "agent_ubuntu_exec", cmd, "ubuntu-agent", "POLICY", "DENIED", "Acceso denegado por el usuario")
         }
-        speakReply("Acceso denegado, jefe. Ejecución cancelada.", actor)
+        speakReply("Acceso denegado. Ejecución cancelada.", actor)
     }
 
     fun dismissAgentExecutionWindow() {
+        agentExecJob?.cancel()
+        agentExecJob = null
         if (_uiState.value.agentExecutionWindow?.status == AgentExecStatus.AWAITING_AUTH) {
             pendingAgentCommand = null
             pendingAgentScriptPath = null
@@ -2544,7 +2700,57 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             autoPlay = autoPlay,
             loadSeq = 1
         )
-        _uiState.value = _uiState.value.copy(floatingWindows = current + newWin)
+        val updated = current + newWin
+        val shouldAutoTile = _uiState.value.tiledWindowsMode || updated.count { !it.isMinimized } >= 3
+        _uiState.value = _uiState.value.copy(
+            floatingWindows = updated,
+            tiledWindowsMode = shouldAutoTile
+        )
+    }
+
+    fun toggleTiledMode() {
+        val next = !_uiState.value.tiledWindowsMode
+        val updated = if (next) {
+            _uiState.value.floatingWindows.mapIndexed { idx, w ->
+                w.copy(isMinimized = idx >= 4, isMaximized = false)
+            }
+        } else {
+            _uiState.value.floatingWindows
+        }
+        _uiState.value = _uiState.value.copy(
+            floatingWindows = updated,
+            tiledWindowsMode = next
+        )
+    }
+
+    fun updateTileSplit(splitX: Float, splitY: Float) {
+        _uiState.value = _uiState.value.copy(
+            tileSplitX = splitX.coerceIn(0.28f, 0.72f),
+            tileSplitY = splitY.coerceIn(0.28f, 0.72f)
+        )
+    }
+
+    fun clearAllOverlays(actor: String = "UI") {
+        activeJob?.cancel()
+        agentExecJob?.cancel()
+        agentExecJob = null
+        pendingAgentCommand = null
+        pendingAgentScriptPath = null
+        cancelProgressNarration()
+        voice.clearMediaSilence()
+        _uiState.value = _uiState.value.copy(
+            floatingWindows = emptyList(),
+            tiledWindowsMode = false,
+            tileSplitX = 0.5f,
+            tileSplitY = 0.5f,
+            agentExecutionWindow = null,
+            activeReport = null,
+            streamingDraft = "",
+            statusMessage = "",
+            presenceMode = PresenceMode.IDLE
+        )
+        finishAura(AuraPhase.OFF, "")
+        speakReply("Pantalla limpia. Todo cerrado.", actor)
     }
 
     fun bringWindowToFront(id: String) {
@@ -2572,7 +2778,10 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
 
     fun closeWindow(id: String) {
         val remaining = _uiState.value.floatingWindows.filterNot { it.id == id }
-        _uiState.value = _uiState.value.copy(floatingWindows = remaining)
+        _uiState.value = _uiState.value.copy(
+            floatingWindows = remaining,
+            tiledWindowsMode = if (remaining.size <= 1) false else _uiState.value.tiledWindowsMode
+        )
         if (remaining.isEmpty()) {
             voice.clearMediaSilence()
         }

@@ -15,7 +15,9 @@ data class ShellChainSegment(
 data class ParsedStage(
     val rawCommand: String,
     val redirectFile: String? = null,
-    val redirectAppend: Boolean = false
+    val redirectAppend: Boolean = false,
+    val inputFile: String? = null,
+    val mergeStderr: Boolean = false
 )
 
 object AdvancedShellParser {
@@ -130,14 +132,23 @@ object AdvancedShellParser {
     }
 
     fun parseRedirection(stage: String): ParsedStage {
+        var working = stage.trim()
+        var mergeStderr = false
+        val stderrMergeRegex = Regex("""(?<!\S)2>&1(?!\S)""")
+        if (stderrMergeRegex.containsMatchIn(working)) {
+            mergeStderr = true
+            working = working.replace(stderrMergeRegex, "").trim()
+        }
+
         var inSingle = false
         var inDouble = false
         var escaped = false
-        var redirectIdx = -1
-        var append = false
+        var outRedirectIdx = -1
+        var outAppend = false
+        var inRedirectIdx = -1
         var i = 0
-        while (i < stage.length) {
-            val ch = stage[i]
+        while (i < working.length) {
+            val ch = working[i]
             when {
                 escaped -> {
                     escaped = false
@@ -155,22 +166,54 @@ object AdvancedShellParser {
                     inDouble = !inDouble
                     i++
                 }
-                !inSingle && !inDouble && ch == '>' -> {
-                    redirectIdx = i
-                    append = (i + 1 < stage.length && stage[i + 1] == '>')
-                    break
+                !inSingle && !inDouble && ch == '>' && outRedirectIdx < 0 -> {
+                    outRedirectIdx = i
+                    outAppend = (i + 1 < working.length && working[i + 1] == '>')
+                    i += if (outAppend) 2 else 1
+                }
+                !inSingle && !inDouble && ch == '<' && inRedirectIdx < 0 && (i + 1 >= working.length || working[i + 1] != '<') -> {
+                    inRedirectIdx = i
+                    i++
                 }
                 else -> i++
             }
         }
-        if (redirectIdx < 0) return ParsedStage(stage.trim())
-        val cmdPart = stage.substring(0, redirectIdx).trim()
-        val targetStart = if (append) redirectIdx + 2 else redirectIdx + 1
-        val targetPart = stage.substring(targetStart).trim().trim('"', '\'')
+
+        var cmdPart = working
+        var redirectFile: String? = null
+        var inputFile: String? = null
+
+        if (outRedirectIdx >= 0 && (inRedirectIdx < 0 || outRedirectIdx > inRedirectIdx)) {
+            val targetStart = if (outAppend) outRedirectIdx + 2 else outRedirectIdx + 1
+            redirectFile = working.substring(targetStart).trim().trim('"', '\'').ifBlank { null }
+            cmdPart = working.substring(0, outRedirectIdx).trim()
+            if (inRedirectIdx >= 0) {
+                val inPart = cmdPart.substring(inRedirectIdx + 1).trim().trim('"', '\'')
+                inputFile = inPart.ifBlank { null }
+                cmdPart = cmdPart.substring(0, inRedirectIdx).trim()
+            }
+        } else if (inRedirectIdx >= 0) {
+            val inTarget = working.substring(inRedirectIdx + 1).trim()
+            if (outRedirectIdx >= 0) {
+                val outInRemainder = outRedirectIdx - (inRedirectIdx + 1)
+                if (outInRemainder > 0) {
+                    inputFile = inTarget.substring(0, outInRemainder).trim().trim('"', '\'').ifBlank { null }
+                    val targetStart = if (outAppend) outRedirectIdx + 2 else outRedirectIdx + 1
+                    redirectFile = working.substring(targetStart).trim().trim('"', '\'').ifBlank { null }
+                    cmdPart = working.substring(0, inRedirectIdx).trim()
+                }
+            } else {
+                inputFile = inTarget.trim('"', '\'').ifBlank { null }
+                cmdPart = working.substring(0, inRedirectIdx).trim()
+            }
+        }
+
         return ParsedStage(
             rawCommand = cmdPart,
-            redirectFile = targetPart.ifBlank { null },
-            redirectAppend = append
+            redirectFile = redirectFile,
+            redirectAppend = outAppend,
+            inputFile = inputFile,
+            mergeStderr = mergeStderr
         )
     }
 
@@ -208,6 +251,10 @@ object AdvancedShellParser {
                             out.append(ch)
                             i++
                         }
+                    } else if (i + 1 < raw.length && raw[i + 1] in setOf('?', '#', '@', '*')) {
+                        val special = raw[i + 1].toString()
+                        out.append(envVars[special].orEmpty())
+                        i += 2
                     } else {
                         var j = i + 1
                         while (j < raw.length && (raw[j].isLetterOrDigit() || raw[j] == '_')) j++
@@ -219,6 +266,62 @@ object AdvancedShellParser {
                             out.append(ch)
                             i++
                         }
+                    }
+                }
+                else -> {
+                    out.append(ch)
+                    i++
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    suspend fun expandCommandSubstitutions(
+        raw: String,
+        evaluator: suspend (String) -> String
+    ): String {
+        if (!raw.contains("$(")) return raw
+        val out = StringBuilder()
+        var inSingle = false
+        var escaped = false
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                escaped -> {
+                    out.append(ch)
+                    escaped = false
+                    i++
+                }
+                ch == '\\' && !inSingle -> {
+                    out.append(ch)
+                    escaped = true
+                    i++
+                }
+                ch == '\'' -> {
+                    inSingle = !inSingle
+                    out.append(ch)
+                    i++
+                }
+                !inSingle && ch == '$' && i + 1 < raw.length && raw[i + 1] == '(' -> {
+                    var depth = 1
+                    var j = i + 2
+                    while (j < raw.length && depth > 0) {
+                        when (raw[j]) {
+                            '(' -> depth++
+                            ')' -> depth--
+                        }
+                        if (depth > 0) j++
+                    }
+                    if (depth == 0) {
+                        val inner = raw.substring(i + 2, j).trim()
+                        val evaluated = evaluator(inner).trimEnd('\n', '\r')
+                        out.append(evaluated)
+                        i = j + 1
+                    } else {
+                        out.append(ch)
+                        i++
                     }
                 }
                 else -> {

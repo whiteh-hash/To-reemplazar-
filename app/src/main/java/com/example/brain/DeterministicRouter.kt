@@ -41,6 +41,7 @@ sealed interface DeterministicMatch {
     data object MorningBriefRequest : DeterministicMatch
     data object EnvironmentReportRequest : DeterministicMatch
     data object VoiceTestRequest : DeterministicMatch
+    data object ClearAllOverlaysRequest : DeterministicMatch
     data class DeepResearchRequest(val query: String) : DeterministicMatch
 }
 
@@ -161,7 +162,24 @@ object DeterministicRouter {
                 asReport = true
             )
         }
-        if (text.contains("divide pantalla") || text.contains("mosaico")) {
+        if (text.contains("limpia todo") || text.contains("limpiar todo") ||
+            text.contains("cierra todo") || text.contains("cerrar todo") ||
+            text.contains("despeja la pantalla") || text.contains("limpiar pantalla") ||
+            text.contains("limpia la pantalla") || text.contains("limpia las ventanas") ||
+            text.contains("limpiar ventanas") || text.contains("ya terminé de leer") ||
+            text.contains("ya termine de leer") || text.contains("ya terminé de analizar") ||
+            text.contains("ya termine de analizar") || text.contains("limpia el informe") ||
+            text.contains("cerrar reporte") || text.contains("cierra el reporte") ||
+            text.contains("cierra el informe")
+        ) {
+            return DeterministicMatch.ClearAllOverlaysRequest
+        }
+        if (text.contains("divide pantalla") || text.contains("mosaico") ||
+            text.contains("4 pantallas") || text.contains("cuatro pantallas") ||
+            text.contains("3 pantallas") || text.contains("tres pantallas") ||
+            text.contains("2 pantallas") || text.contains("dos pantallas") ||
+            text.contains("multipantalla") || text.contains("acomoda las ventanas")
+        ) {
             return DeterministicMatch.WindowCommand("tile")
         }
         if (text.contains("agranda ventana") || text.contains("ventana grande") || text.contains("haz más grande la ventana") || text.contains("haz mas grande la ventana")) {

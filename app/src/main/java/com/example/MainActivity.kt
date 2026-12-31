@@ -833,6 +833,12 @@ private fun CapitainRoot(
             InAppWindowOverlay(
                 windows = uiState.floatingWindows,
                 adBlockEnabled = uiState.settings.adBlockEnabled,
+                isTiledMode = uiState.tiledWindowsMode,
+                splitX = uiState.tileSplitX,
+                splitY = uiState.tileSplitY,
+                onSplitChange = { sx, sy -> viewModel.updateTileSplit(sx, sy) },
+                onToggleTileMode = { viewModel.toggleTiledMode() },
+                onClearAll = { viewModel.clearAllOverlays("UI") },
                 onBringToFront = { viewModel.bringWindowToFront(it) },
                 onMoveWindow = { id, x, y -> viewModel.moveWindow(id, x, y) },
                 onResizeWindow = { id, w, h -> viewModel.resizeWindow(id, w, h) },
@@ -851,6 +857,7 @@ private fun CapitainRoot(
                 onAuthorize = { viewModel.authorizePendingExecution("UI") },
                 onDeny = { viewModel.denyPendingExecution("UI") },
                 onDismiss = { viewModel.dismissAgentExecutionWindow() },
+                onCancel = { viewModel.cancelPendingOrRunningExecution() },
                 onOpenTerminal = {
                     viewModel.dismissAgentExecutionWindow()
                     viewModel.navigate(AppDestination.TERMINAL)
