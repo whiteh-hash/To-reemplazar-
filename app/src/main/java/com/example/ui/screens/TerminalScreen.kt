@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -110,7 +113,9 @@ fun TerminalScreen(
     onCreatePlaybook: (String, String, String, String) -> Unit,
     modifier: Modifier = Modifier,
     commandHistory: List<String> = emptyList(),
-    onGetSuggestions: (String) -> List<String> = { emptyList() }
+    onGetSuggestions: (String) -> List<String> = { emptyList() },
+    onMountStorage: (Uri) -> Unit = {},
+    onUnmountStorage: () -> Unit = {}
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
     var commandDraft by remember { mutableStateOf("") }
@@ -121,19 +126,25 @@ fun TerminalScreen(
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
 
+    val storagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onMountStorage(uri)
+    }
+
     val quickCommands = remember {
         listOf(
             "neofetch",
+            "mount",
             "ubuntu",
             "ls -la",
             "apt list",
-            "cat .ubuntu/os-release",
+            "mkscript demo.sh echo hola; ls",
             "sh scripts/hello_pipeline.sh",
             "alias",
             "env",
             "tree",
             "sysinfo",
-            "motd",
             "df -h",
             "ps",
             "help"
@@ -439,14 +450,20 @@ fun TerminalScreen(
                 }
 
                 1 -> {
+                    val browsingStorage = workspaceDir.startsWith("__storage__")
                     LazyColumn(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         item {
-                            UbuntuBridgeCard(
+                            UbuntuStorageAndBridgeCard(
                                 env = env,
+                                onMountFolder = { storagePickerLauncher.launch(null) },
+                                onUnmountFolder = onUnmountStorage,
+                                onBrowseStorage = { onRefreshWorkspace("__storage__") },
+                                onBrowseRoot = { onRefreshWorkspace("") },
+                                browsingStorage = browsingStorage,
                                 onGenerateScript = {
                                     onGenerateUbuntuScript()
                                     activeTab = 0
@@ -455,24 +472,37 @@ fun TerminalScreen(
                             )
                         }
                         item {
+                            val displayDir = when {
+                                browsingStorage -> {
+                                    val sub = workspaceDir.removePrefix("__storage__").trimStart('/')
+                                    if (sub.isEmpty()) "/mnt/storage" else "/mnt/storage/$sub"
+                                }
+                                workspaceDir.isBlank() -> "/workspace"
+                                else -> "/workspace/$workspaceDir"
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = if (workspaceDir.isBlank()) "/workspace" else "/workspace/$workspaceDir",
+                                    text = displayDir,
                                     style = MaterialTheme.typography.labelLarge,
                                     fontFamily = FontFamily.Monospace,
-                                    color = CyanPresence,
+                                    color = if (browsingStorage) EmeraldNominal else CyanPresence,
                                     modifier = Modifier.weight(1f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Row {
-                                    if (workspaceDir.isNotBlank()) {
+                                    val canGoUp = if (browsingStorage) {
+                                        workspaceDir.removePrefix("__storage__").trimStart('/').isNotEmpty()
+                                    } else {
+                                        workspaceDir.isNotBlank()
+                                    }
+                                    if (canGoUp) {
                                         TextButton(onClick = {
-                                            val parent = workspaceDir.substringBeforeLast('/', "")
+                                            val parent = workspaceDir.substringBeforeLast('/', if (browsingStorage) "__storage__" else "")
                                             onRefreshWorkspace(parent)
                                         }) {
                                             Text("Subir")
@@ -741,11 +771,6 @@ private fun EnvironmentHeaderStrip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val shizukuText = if (env?.shizukuConnected == true) {
-                    "SHIZUKU UID ${env.shizukuUid}"
-                } else {
-                    "SANDBOX LOCAL"
-                }
                 val ubuntuVersion = env?.ubuntuLayerVersion ?: "24.04 LTS"
                 val currentDir = env?.currentDir ?: "~"
                 Row(
@@ -758,11 +783,21 @@ private fun EnvironmentHeaderStrip(
                         fontWeight = FontWeight.Bold,
                         color = AmberAttention
                     )
+                    val statusLabel = when {
+                        env?.mountedStorageReady == true -> "STORAGE MONTADO"
+                        env?.shizukuConnected == true -> "ANDROID UID ${env.shizukuUid}"
+                        else -> "FUENTE ÚNICA"
+                    }
+                    val statusColor = when {
+                        env?.mountedStorageReady == true -> EmeraldNominal
+                        env?.shizukuConnected == true -> CyanPresence
+                        else -> TitaniumSecondary
+                    }
                     Text(
-                        text = shizukuText,
+                        text = statusLabel,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (env?.shizukuConnected == true) EmeraldNominal else CyanPresence
+                        color = statusColor
                     )
                 }
                 Text(
@@ -811,8 +846,9 @@ private fun TerminalEntryCard(
 ) {
     val badgeColor = when {
         entry.isError -> CrimsonRisk
-        entry.source.startsWith("SHIZUKU") -> EmeraldNominal
-        entry.source == "UBUNTU-BRIDGE" -> AmberAttention
+        entry.source.contains("STORAGE") -> EmeraldNominal
+        entry.source.contains("ANDROID") -> AmberAttention
+        entry.source.contains("POLICY") -> CrimsonRisk
         else -> CyanPresence
     }
     Surface(
@@ -865,8 +901,13 @@ private fun TerminalEntryCard(
 }
 
 @Composable
-private fun UbuntuBridgeCard(
+private fun UbuntuStorageAndBridgeCard(
     env: ShellEnvironmentSnapshot?,
+    onMountFolder: () -> Unit,
+    onUnmountFolder: () -> Unit,
+    onBrowseStorage: () -> Unit,
+    onBrowseRoot: () -> Unit,
+    browsingStorage: Boolean,
     onGenerateScript: () -> Unit,
     onOpenTermux: () -> Unit
 ) {
@@ -876,28 +917,75 @@ private fun UbuntuBridgeCard(
         border = BorderStroke(1.dp, ObsidianOutline),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "CAPA UBUNTU ${env?.ubuntuLayerVersion ?: "24.04 LTS"} + PUENTE TERMUX",
+                text = "UBUNTU ${env?.ubuntuLayerVersion ?: "24.04 LTS"} · ALMACENAMIENTO Y ENTORNO",
                 style = MaterialTheme.typography.labelLarge,
                 color = AmberAttention
             )
             Text(
-                text = if (env?.termuxInstalled == true) {
-                    "El perfil Ubuntu ${env.ubuntuLayerVersion} está compilado en este APK y funciona offline con shell avanzado. Termux ${env.termuxVersion} detectado: genera el script PRoot para paquetes nativos ARM64 (python3, git, gcc) sin root."
+                text = if (env?.mountedStorageReady == true) {
+                    "Almacenamiento montado en /mnt/storage (${env.mountedStorageName}). Los comandos ls, find, grep, sed -i, write, mkscript y sh funcionan directamente sobre esa carpeta."
                 } else {
-                    "La capa Ubuntu ${env?.ubuntuLayerVersion ?: "24.04 LTS"} (os-release, motd, scripts y shell GNU) se compila en el APK y corre offline. Por políticas W^X de Android, los binarios ARM64 nativos (python3, git, gcc) requieren ejecutar el script incluido en Termux + PRoot."
+                    "Monta cualquier carpeta real de tu dispositivo en /mnt/storage mediante el selector oficial de Android (sin permisos invasivos) para buscar, editar y ejecutar scripts desde Ubuntu."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = TitaniumSecondary
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
+                    onClick = onMountFolder,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldNominal, contentColor = ObsidianVoid),
+                    modifier = Modifier.testTag("ubuntu_mount_storage_button")
+                ) {
+                    Text(if (env?.mountedStorageReady == true) "Cambiar carpeta" else "Montar carpeta")
+                }
+                if (env?.mountedStorageReady == true) {
+                    OutlinedButton(
+                        onClick = onUnmountFolder,
+                        modifier = Modifier.testTag("ubuntu_unmount_storage_button")
+                    ) {
+                        Text("Desmontar")
+                    }
+                }
+            }
+            if (env?.mountedStorageReady == true) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !browsingStorage,
+                        onClick = onBrowseRoot,
+                        label = { Text("/workspace") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanDeepContainer,
+                            selectedLabelColor = CyanPresence
+                        )
+                    )
+                    FilterChip(
+                        selected = browsingStorage,
+                        onClick = onBrowseStorage,
+                        label = { Text("/mnt/storage") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldNominal.copy(alpha = 0.2f),
+                            selectedLabelColor = EmeraldNominal
+                        )
+                    )
+                }
+            }
+            Text(
+                text = if (env?.termuxInstalled == true) {
+                    "Termux ${env.termuxVersion} detectado. Para binarios ELF nativos ARM64 (python3, git, gcc) genera el script PRoot oficial."
+                } else {
+                    "Nota de compilación: esta capa Ubuntu está compilada en el APK. Por seguridad W^X de Android, los binarios nativos ARM64 (python3, git, gcc) requieren Termux + PRoot ('ubuntu setup')."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = TitaniumSecondary
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
                     onClick = onGenerateScript,
-                    colors = ButtonDefaults.buttonColors(containerColor = CyanPresence, contentColor = ObsidianVoid),
                     modifier = Modifier.testTag("ubuntu_generate_script_button")
                 ) {
-                    Text("Generar script Ubuntu")
+                    Text("Script Termux PRoot")
                 }
                 if (env?.termuxInstalled == true) {
                     OutlinedButton(onClick = onOpenTermux) {

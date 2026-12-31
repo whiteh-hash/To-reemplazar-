@@ -42,7 +42,10 @@ data class ShellEnvironmentSnapshot(
     val ubuntuBridgeScriptReady: Boolean,
     val currentDir: String = "~",
     val ubuntuLayerVersion: String = "24.04 LTS",
-    val aliasesCount: Int = 0
+    val aliasesCount: Int = 0,
+    val mountedStorageReady: Boolean = false,
+    val mountedStorageName: String = "",
+    val mountedStorageUri: String = ""
 )
 
 data class WorkspaceFileItem(

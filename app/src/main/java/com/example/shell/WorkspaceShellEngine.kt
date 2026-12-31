@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.StatFs
 import android.util.Base64
@@ -47,9 +48,14 @@ class WorkspaceShellEngine(
         .followRedirects(true)
         .build()
 
+    private val storageMount = SafStorageMount(context)
+
     @Volatile private var currentRelDir: String = ""
+    @Volatile private var inMountedStorage: Boolean = false
+    @Volatile private var storageRelDir: String = ""
     private val envVars = ConcurrentHashMap<String, String>()
     private val aliases = ConcurrentHashMap<String, String>()
+    private val executableScripts = ConcurrentHashMap.newKeySet<String>()
 
     init {
         UbuntuAssetsBootstrap.ensureExtracted(context, rootDir, scriptsDir)
@@ -65,7 +71,8 @@ class WorkspaceShellEngine(
         envVars["SHELL"] = "/bin/capitain-sh"
         envVars["TERM"] = "xterm-256color"
         envVars["UBUNTU_VERSION"] = UbuntuAssetsBootstrap.readUbuntuPrettyName(rootDir)
-        envVars["PATH"] = "/workspace/scripts:/usr/local/bin:/usr/bin:/bin"
+        envVars["PATH"] = "/workspace/scripts:/mnt/storage:/usr/local/bin:/usr/bin:/bin"
+        envVars["STORAGE"] = "/mnt/storage"
         envVars["LANG"] = "es_419.UTF-8"
 
         aliases["ll"] = "ls -la"
@@ -75,6 +82,7 @@ class WorkspaceShellEngine(
         aliases["u"] = "ubuntu"
         aliases["gs"] = "sysinfo"
         aliases["nf"] = "neofetch"
+        aliases["st"] = "cd /mnt/storage"
     }
 
     private fun seedDefaultsIfNeeded() {
@@ -136,24 +144,137 @@ class WorkspaceShellEngine(
         }
     }
 
-    fun getCurrentPromptDir(): String = if (currentRelDir.isEmpty()) "~" else "~/$currentRelDir"
+    fun mountDeviceStorage(uri: Uri): Result<SafMountInfo> {
+        val result = storageMount.mountTree(uri)
+        result.onSuccess { info ->
+            envVars["MOUNTED_STORAGE"] = info.displayName
+        }
+        return result
+    }
+
+    fun unmountDeviceStorage(): String {
+        if (inMountedStorage) {
+            inMountedStorage = false
+            storageRelDir = ""
+            currentRelDir = ""
+            envVars["PWD"] = "/workspace"
+        }
+        envVars.remove("MOUNTED_STORAGE")
+        return storageMount.unmount()
+    }
+
+    fun getMountedStorageInfo(): SafMountInfo = storageMount.getMountInfo()
+
+    fun listStorageBrowser(relativeDir: String = ""): List<WorkspaceFileItem> =
+        storageMount.listChildren(relativeDir).map {
+            WorkspaceFileItem(
+                relativePath = it.relativePath,
+                name = it.name,
+                isDirectory = it.isDirectory,
+                sizeBytes = it.sizeBytes,
+                lastModified = it.lastModified
+            )
+        }
+
+    fun readStorageFile(relativePath: String): Result<String> = storageMount.readText(relativePath)
+
+    fun writeStorageFile(relativePath: String, content: String, append: Boolean = false): Result<String> =
+        storageMount.writeText(relativePath, content, append)
+
+    fun deleteStoragePath(relativePath: String): Result<String> = storageMount.delete(relativePath)
+
+    private sealed class VPath {
+        data class Local(val file: File) : VPath()
+        data class Storage(val relPath: String) : VPath()
+    }
+
+    private fun resolveVirtualPath(rawPath: String): VPath? {
+        val trimmed = rawPath.trim()
+        // Explicit mount aliases
+        when {
+            trimmed == "/mnt/storage" || trimmed == "/mnt/storage/" || trimmed == "~/storage" || trimmed == "~/storage/" -> {
+                return VPath.Storage("")
+            }
+            trimmed.startsWith("/mnt/storage/") -> {
+                return VPath.Storage(storageMount.normalizeRelative(trimmed.removePrefix("/mnt/storage/")))
+            }
+            trimmed.startsWith("~/storage/") -> {
+                return VPath.Storage(storageMount.normalizeRelative(trimmed.removePrefix("~/storage/")))
+            }
+            !inMountedStorage && (trimmed == "storage" || trimmed.startsWith("storage/")) && storageMount.getMountInfo().isMounted -> {
+                return VPath.Storage(storageMount.normalizeRelative(trimmed.removePrefix("storage").trimStart('/')))
+            }
+        }
+        if (inMountedStorage) {
+            if (trimmed == "~" || trimmed == "/") return VPath.Local(rootDir.canonicalFile)
+            if (trimmed.startsWith("~/")) {
+                val target = File(rootDir, trimmed.removePrefix("~/")).canonicalFile
+                return if (isInsideRoot(target)) VPath.Local(target) else null
+            }
+            if (trimmed.startsWith("/")) {
+                val target = File(rootDir, trimmed.removePrefix("/")).canonicalFile
+                return if (isInsideRoot(target)) VPath.Local(target) else null
+            }
+            val combined = if (trimmed.isEmpty() || trimmed == ".") storageRelDir else "$storageRelDir/$trimmed"
+            return VPath.Storage(storageMount.normalizeRelative(combined))
+        }
+        return resolveFromCwd(trimmed)?.let { VPath.Local(it) }
+    }
+
+    private fun isInsideRoot(target: File): Boolean {
+        val rootPath = rootDir.canonicalPath
+        return target.path == rootPath || target.path.startsWith(rootPath + File.separator)
+    }
+
+    private fun formatVPath(vp: VPath): String = when (vp) {
+        is VPath.Local -> relativeOf(vp.file).ifEmpty { "~" }
+        is VPath.Storage -> if (vp.relPath.isEmpty()) "/mnt/storage" else "/mnt/storage/${vp.relPath}"
+    }
+
+    private fun sourceFor(vp: VPath?): String = when (vp) {
+        is VPath.Storage -> "UBUNTU · STORAGE"
+        else -> "UBUNTU"
+    }
+
+    fun getCurrentPromptDir(): String {
+        return if (inMountedStorage) {
+            if (storageRelDir.isEmpty()) "/mnt/storage" else "/mnt/storage/$storageRelDir"
+        } else {
+            if (currentRelDir.isEmpty()) "~" else "~/$currentRelDir"
+        }
+    }
 
     fun getAutocompleteSuggestions(prefix: String): List<String> {
         val trimmed = prefix.trimStart()
         val lastWord = trimmed.substringAfterLast(' ')
         if (trimmed.isEmpty() || !trimmed.contains(' ')) {
             val commands = (ShellPolicyGuard.allBuiltinNames() + aliases.keys).distinct().sorted()
-            return if (lastWord.isEmpty()) listOf("neofetch", "ls -la", "apt list", "ubuntu", "tree", "help")
+            return if (lastWord.isEmpty()) listOf("neofetch", "mount", "ls -la", "find ", "mkscript ", "help")
             else commands.filter { it.startsWith(lastWord, ignoreCase = true) }.take(8)
         }
-        val dirFile = resolveFromCwd(lastWord.substringBeforeLast('/', "")) ?: return emptyList()
+        val parentPart = if (lastWord.contains('/')) lastWord.substringBeforeLast('/') else ""
         val namePrefix = if (lastWord.contains('/')) lastWord.substringAfterLast('/') else lastWord
-        val baseDirPrefix = if (lastWord.contains('/')) lastWord.substringBeforeLast('/') + "/" else ""
-        val children = dirFile.listFiles()?.filter { it != historyFile }?.sortedBy { it.name.lowercase() }.orEmpty()
-        return children
-            .filter { namePrefix.isEmpty() || it.name.startsWith(namePrefix, ignoreCase = true) }
-            .take(8)
-            .map { baseDirPrefix + it.name + if (it.isDirectory) "/" else "" }
+        val baseDirPrefix = if (lastWord.contains('/')) "$parentPart/" else ""
+        val targetVp = resolveVirtualPath(parentPart) ?: return emptyList()
+        return when (targetVp) {
+            is VPath.Storage -> {
+                if (!storageMount.getMountInfo().isMounted) return listOf("/mnt/storage")
+                storageMount.listChildren(targetVp.relPath)
+                    .filter { namePrefix.isEmpty() || it.name.startsWith(namePrefix, ignoreCase = true) }
+                    .take(8)
+                    .map { baseDirPrefix + it.name + if (it.isDirectory) "/" else "" }
+            }
+            is VPath.Local -> {
+                val extra = if (storageMount.getMountInfo().isMounted && parentPart.isEmpty() && "/mnt/storage".startsWith(namePrefix, true)) {
+                    listOf("/mnt/storage/")
+                } else emptyList()
+                val children = targetVp.file.listFiles()?.filter { it != historyFile }?.sortedBy { it.name.lowercase() }.orEmpty()
+                (extra + children
+                    .filter { namePrefix.isEmpty() || it.name.startsWith(namePrefix, ignoreCase = true) }
+                    .take(8)
+                    .map { baseDirPrefix + it.name + if (it.isDirectory) "/" else "" }).take(8)
+            }
+        }
     }
 
     suspend fun getEnvironmentSnapshot(): ShellEnvironmentSnapshot = withContext(Dispatchers.IO) {
@@ -168,6 +289,7 @@ class WorkspaceShellEngine(
         val files = rootDir.walkTopDown().filter { it.isFile && it != historyFile }.toList()
         val totalBytes = files.sumOf { it.length() }
         val bridgeScript = File(scriptsDir, "setup_ubuntu_termux.sh")
+        val mountInfo = storageMount.getMountInfo()
         ShellEnvironmentSnapshot(
             kernelRelease = System.getProperty("os.version") ?: "desconocido",
             architecture = Build.SUPPORTED_ABIS.firstOrNull() ?: "desconocida",
@@ -186,7 +308,10 @@ class WorkspaceShellEngine(
             ubuntuBridgeScriptReady = bridgeScript.exists(),
             currentDir = getCurrentPromptDir(),
             ubuntuLayerVersion = UbuntuAssetsBootstrap.readUbuntuPrettyName(rootDir),
-            aliasesCount = aliases.size
+            aliasesCount = aliases.size,
+            mountedStorageReady = mountInfo.isMounted,
+            mountedStorageName = mountInfo.displayName,
+            mountedStorageUri = mountInfo.treeUriString
         )
     }
 
@@ -201,8 +326,8 @@ class WorkspaceShellEngine(
             return@withContext TerminalEntry(
                 id = startedAt,
                 command = "",
-                output = "Escribe 'help' para comandos Ubuntu/GNU o 'neofetch' para ver el entorno.",
-                source = "UBUNTU-SH",
+                output = "Ubuntu 24.04 listo. Escribe 'help' para comandos o 'mount' para ver tu almacenamiento.",
+                source = "UBUNTU",
                 isError = false,
                 durationMs = 0L
             )
@@ -224,10 +349,10 @@ class WorkspaceShellEngine(
 
     private suspend fun executeChain(rawLine: String, allowShizuku: Boolean): Triple<String, String, Boolean> {
         val segments = AdvancedShellParser.splitChain(rawLine)
-        if (segments.isEmpty()) return Triple("", "UBUNTU-SH", false)
+        if (segments.isEmpty()) return Triple("", "UBUNTU", false)
         val outputs = mutableListOf<String>()
         var lastFailed = false
-        var lastSource = "UBUNTU-SH"
+        var lastSource = "UBUNTU"
         for (seg in segments) {
             val shouldRun = when (seg.runCondition) {
                 ChainOperator.NONE, ChainOperator.ALWAYS -> true
@@ -241,16 +366,15 @@ class WorkspaceShellEngine(
             lastSource = res.second
             lastFailed = res.third
         }
-        val sourceTag = if (segments.size > 1) "UBUNTU-CHAIN" else lastSource
-        return Triple(outputs.joinToString("\n"), sourceTag, lastFailed)
+        return Triple(outputs.joinToString("\n"), lastSource, lastFailed)
     }
 
     private suspend fun executePipeline(rawPipe: String, allowShizuku: Boolean): Triple<String, String, Boolean> {
         val stages = AdvancedShellParser.splitPipeline(rawPipe)
-        if (stages.isEmpty()) return Triple("", "UBUNTU-SH", false)
+        if (stages.isEmpty()) return Triple("", "UBUNTU", false)
         var stdin: String? = null
         var lastOut = ""
-        var lastSource = "UBUNTU-SH"
+        var lastSource = "UBUNTU"
         var lastErr = false
         for (stageRaw in stages) {
             val expandedVars = AdvancedShellParser.expandVariables(stageRaw, envVars)
@@ -262,17 +386,19 @@ class WorkspaceShellEngine(
             lastSource = res.second
             lastErr = res.third
             if (parsed.redirectFile != null && !lastErr) {
-                val writeRes = writeFileFromCwd(parsed.redirectFile, lastOut + if (lastOut.endsWith("\n") || lastOut.isEmpty()) "" else "\n", parsed.redirectAppend)
+                val targetVp = resolveVirtualPath(parsed.redirectFile)
+                val payload = lastOut + if (lastOut.endsWith("\n") || lastOut.isEmpty()) "" else "\n"
+                val writeRes = if (targetVp != null) writeTextVirtual(targetVp, payload, parsed.redirectAppend)
+                else Result.failure(SecurityException("Ruta bloqueada o inválida: ${parsed.redirectFile}"))
                 if (writeRes.isFailure) {
-                    return Triple(writeRes.exceptionOrNull()?.message ?: "Error al redirigir salida.", "POLICY", true)
+                    return Triple(writeRes.exceptionOrNull()?.message ?: "Error al redirigir salida.", "UBUNTU · POLICY", true)
                 }
                 lastOut = ""
-                lastSource = "REDIRECT"
+                lastSource = sourceFor(targetVp)
             }
             stdin = lastOut
         }
-        val finalSource = if (stages.size > 1 && !lastErr) "PIPELINE" else lastSource
-        return Triple(lastOut, finalSource, lastErr)
+        return Triple(lastOut, lastSource, lastErr)
     }
 
     private suspend fun executeSingleStage(
@@ -281,7 +407,7 @@ class WorkspaceShellEngine(
         allowShizuku: Boolean
     ): Triple<String, String, Boolean> {
         val trimmed = command.trim()
-        if (trimmed.isEmpty()) return Triple("", "UBUNTU-SH", false)
+        if (trimmed.isEmpty()) return Triple("", "UBUNTU", false)
         val tokens = ShellPolicyGuard.tokenize(trimmed)
         val cmd = tokens.firstOrNull()?.lowercase().orEmpty()
         val args = if (tokens.size > 1) tokens.drop(1) else emptyList()
@@ -291,7 +417,7 @@ class WorkspaceShellEngine(
             val k = trimmed.substringBefore('=').trim()
             val v = trimmed.substringAfter('=').trim().trim('"', '\'')
             envVars[k] = v
-            return Triple("", "UBUNTU-SH", false)
+            return Triple("", "UBUNTU", false)
         }
 
         val isSystemPathRead = cmd in setOf("ls", "cat") && stdin == null &&
@@ -306,19 +432,19 @@ class WorkspaceShellEngine(
 
     private suspend fun executeShizukuRead(rawCommand: String, allowShizuku: Boolean): Triple<String, String, Boolean> {
         val decision = ShellPolicyGuard.classifyForShizuku(rawCommand)
-        if (decision.tier == ShellCommandTier.BLOCKED) return Triple(decision.reason, "POLICY", true)
-        if (!allowShizuku) return Triple("Comando del sistema bloqueado: falta consentimiento de Diagnóstico.", "POLICY", true)
+        if (decision.tier == ShellCommandTier.BLOCKED) return Triple(decision.reason, "UBUNTU · POLICY", true)
+        if (!allowShizuku) return Triple("Comando Android bloqueado: falta consentimiento de Diagnóstico.", "UBUNTU · POLICY", true)
         val snap = shizuku.refreshState()
         if (!snap.isConnected) {
             return Triple(
-                "Comando '$rawCommand' no es built-in y Shizuku no está conectado. Usa 'help' o 'apt list'.",
-                "UBUNTU-SH",
+                "Comando '$rawCommand' no existe en el catálogo Ubuntu y Shizuku no está conectado. Usa 'help' o 'apt list'.",
+                "UBUNTU",
                 true
             )
         }
         return shizuku.execArgv(decision.argv.toTypedArray()).fold(
-            onSuccess = { out -> Triple(out.ifBlank { "OK" }, "SHIZUKU · UID ${snap.uid}", false) },
-            onFailure = { err -> Triple(err.message ?: "Error Shizuku.", "SHIZUKU", true) }
+            onSuccess = { out -> Triple(out.ifBlank { "OK" }, "UBUNTU · ANDROID", false) },
+            onFailure = { err -> Triple(err.message ?: "Error en puente Android.", "UBUNTU · ANDROID", true) }
         )
     }
 
@@ -330,149 +456,212 @@ class WorkspaceShellEngine(
         allowShizuku: Boolean
     ): Triple<String, String, Boolean> = runCatching {
         when (cmd) {
-            "help" -> Triple(buildHelpText(), "UBUNTU-SH", false)
+            "help" -> Triple(buildHelpText(), "UBUNTU", false)
             "motd" -> {
                 val f = File(rootDir, ".ubuntu/motd")
-                Triple(if (f.exists()) f.readText() else "Ubuntu 24.04 Userland Shell listo.", "UBUNTU-SH", false)
+                Triple(if (f.exists()) f.readText() else "Ubuntu 24.04 LTS listo.", "UBUNTU", false)
             }
-            "neofetch", "screenfetch" -> Triple(buildNeofetch(), "UBUNTU-24.04", false)
-            "pwd" -> Triple(if (currentRelDir.isEmpty()) "/workspace" else "/workspace/$currentRelDir", "UBUNTU-SH", false)
+            "neofetch", "screenfetch" -> Triple(buildNeofetch(), "UBUNTU", false)
+            "mount" -> {
+                val m = storageMount.getMountInfo()
+                val out = buildString {
+                    appendLine("/workspace  ->  Ubuntu 24.04 LTS Root (lectura/escritura)")
+                    if (m.isMounted) {
+                        appendLine("/mnt/storage ->  ${m.displayName} (SAF persistente, lectura/escritura)")
+                    } else {
+                        appendLine("/mnt/storage ->  (no montado · pulsa 'Montar carpeta' en la pestaña Workspace)")
+                    }
+                    val snap = shizuku.snapshot.value
+                    appendLine("/android     ->  Shizuku UID 2000 (${if (snap.isConnected) "conectado" else "desconectado"})")
+                }.trim()
+                Triple(out, if (m.isMounted) "UBUNTU · STORAGE" else "UBUNTU", false)
+            }
+            "umount" -> Triple(unmountDeviceStorage(), "UBUNTU", false)
+            "pwd" -> Triple(if (inMountedStorage) {
+                if (storageRelDir.isEmpty()) "/mnt/storage" else "/mnt/storage/$storageRelDir"
+            } else {
+                if (currentRelDir.isEmpty()) "/workspace" else "/workspace/$currentRelDir"
+            }, if (inMountedStorage) "UBUNTU · STORAGE" else "UBUNTU", false)
             "cd" -> {
                 val targetArg = args.firstOrNull().orEmpty().ifBlank { "~" }
-                val next = when {
-                    targetArg == "~" || targetArg == "/" -> rootDir.canonicalFile
-                    targetArg == ".." -> (resolveFromCwd("..") ?: rootDir.canonicalFile)
-                    else -> resolveFromCwd(targetArg)
-                } ?: return@runCatching Triple("cd: ruta fuera del workspace.", "POLICY", true)
-                if (!next.exists() || !next.isDirectory) return@runCatching Triple("cd: no existe el directorio '$targetArg'", "UBUNTU-SH", true)
-                currentRelDir = relativeOf(next)
-                envVars["PWD"] = if (currentRelDir.isEmpty()) "/workspace" else "/workspace/$currentRelDir"
-                Triple("", "UBUNTU-SH", false)
+                val vp = resolveVirtualPath(targetArg)
+                    ?: return@runCatching Triple("cd: ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                when (vp) {
+                    is VPath.Storage -> {
+                        if (!storageMount.getMountInfo().isMounted) {
+                            return@runCatching Triple("cd: /mnt/storage no está montado. Pulsa 'Montar carpeta' en la pestaña Workspace.", "UBUNTU · STORAGE", true)
+                        }
+                        val entry = storageMount.resolveEntry(vp.relPath)
+                            ?: return@runCatching Triple("cd: no existe el directorio '/mnt/storage/${vp.relPath}'", "UBUNTU · STORAGE", true)
+                        if (!entry.isDirectory) return@runCatching Triple("cd: no es un directorio: '$targetArg'", "UBUNTU · STORAGE", true)
+                        inMountedStorage = true
+                        storageRelDir = vp.relPath
+                        envVars["PWD"] = if (vp.relPath.isEmpty()) "/mnt/storage" else "/mnt/storage/${vp.relPath}"
+                        Triple("", "UBUNTU · STORAGE", false)
+                    }
+                    is VPath.Local -> {
+                        if (!vp.file.exists() || !vp.file.isDirectory) {
+                            return@runCatching Triple("cd: no existe el directorio '$targetArg'", "UBUNTU", true)
+                        }
+                        inMountedStorage = false
+                        storageRelDir = ""
+                        currentRelDir = relativeOf(vp.file)
+                        envVars["PWD"] = if (currentRelDir.isEmpty()) "/workspace" else "/workspace/$currentRelDir"
+                        Triple("", "UBUNTU", false)
+                    }
+                }
             }
             "whoami" -> {
                 val snap = shizuku.snapshot.value
-                Triple(if (snap.isConnected) "capitain (shizuku uid=${snap.uid})" else "capitain", "UBUNTU-SH", false)
+                Triple(if (snap.isConnected) "capitain (android uid=${snap.uid})" else "capitain", "UBUNTU", false)
             }
             "id" -> {
                 val snap = shizuku.snapshot.value
                 val uid = android.os.Process.myUid()
-                Triple("uid=$uid(capitain) gid=$uid(capitain) shizuku=${if (snap.isConnected) snap.uid else "off"}", "UBUNTU-SH", false)
+                Triple("uid=$uid(capitain) gid=$uid(capitain) shizuku=${if (snap.isConnected) snap.uid else "off"}", "UBUNTU", false)
             }
             "uname" -> {
                 val env = getEnvironmentSnapshot()
-                if (args.contains("-r")) Triple(env.kernelRelease, "UBUNTU-SH", false)
-                else Triple("Linux ubuntu-s20 ${env.kernelRelease} #1 SMP ${env.architecture} Android/${Build.VERSION.RELEASE} GNU/Linux-compat", "UBUNTU-SH", false)
+                if (args.contains("-r")) Triple(env.kernelRelease, "UBUNTU", false)
+                else Triple("Linux ubuntu-s20 ${env.kernelRelease} #1 SMP ${env.architecture} Android/${Build.VERSION.RELEASE} Ubuntu/${env.ubuntuLayerVersion}", "UBUNTU", false)
             }
-            "date" -> Triple(SimpleDateFormat("EEE MMM d HH:mm:ss z yyyy", Locale.forLanguageTag("es-419")).format(Date()), "UBUNTU-SH", false)
+            "date" -> Triple(SimpleDateFormat("EEE MMM d HH:mm:ss z yyyy", Locale.forLanguageTag("es-419")).format(Date()), "UBUNTU", false)
             "echo" -> {
                 val noNewline = args.firstOrNull() == "-n"
                 val txt = (if (noNewline) args.drop(1) else args).joinToString(" ")
                     .replace("\\n", "\n").replace("\\t", "\t")
-                Triple(txt, "UBUNTU-SH", false)
+                Triple(txt, "UBUNTU", false)
             }
-            "true" -> Triple("", "UBUNTU-SH", false)
-            "false" -> Triple("", "UBUNTU-SH", true)
+            "true" -> Triple("", "UBUNTU", false)
+            "false" -> Triple("", "UBUNTU", true)
             "sleep" -> {
                 val secs = args.firstOrNull()?.toDoubleOrNull()?.coerceIn(0.0, 3.0) ?: 0.5
                 delay((secs * 1000).toLong())
-                Triple("", "UBUNTU-SH", false)
+                Triple("", "UBUNTU", false)
             }
             "which", "type" -> {
-                val q = args.firstOrNull()?.lowercase() ?: return@runCatching Triple("Uso: which <comando>", "UBUNTU-SH", true)
+                val q = args.firstOrNull()?.lowercase() ?: return@runCatching Triple("Uso: which <comando>", "UBUNTU", true)
                 val out = when {
                     aliases.containsKey(q) -> "$q: alias '${aliases[q]}'"
-                    ShellPolicyGuard.isBuiltin(q) -> "/bin/capitain-sh:$q (built-in Ubuntu/GNU)"
-                    else -> "which: $q no encontrado en el shell integrado (requiere Termux/PRoot o Shizuku)."
+                    ShellPolicyGuard.isBuiltin(q) -> "/bin/ubuntu:$q (compilado en Ubuntu 24.04)"
+                    else -> "which: $q no encontrado (usa 'ubuntu setup' para binarios ARM64 en Termux/PRoot)."
                 }
-                Triple(out, "UBUNTU-SH", !aliases.containsKey(q) && !ShellPolicyGuard.isBuiltin(q))
+                Triple(out, "UBUNTU", !aliases.containsKey(q) && !ShellPolicyGuard.isBuiltin(q))
             }
             "dirname" -> {
-                val p = args.firstOrNull() ?: return@runCatching Triple("Uso: dirname <ruta>", "UBUNTU-SH", true)
-                Triple(p.trimEnd('/').substringBeforeLast('/', "."), "UBUNTU-SH", false)
+                val p = args.firstOrNull() ?: return@runCatching Triple("Uso: dirname <ruta>", "UBUNTU", true)
+                Triple(p.trimEnd('/').substringBeforeLast('/', "."), "UBUNTU", false)
             }
             "basename" -> {
-                val p = args.firstOrNull() ?: return@runCatching Triple("Uso: basename <ruta>", "UBUNTU-SH", true)
-                Triple(p.trimEnd('/').substringAfterLast('/'), "UBUNTU-SH", false)
+                val p = args.firstOrNull() ?: return@runCatching Triple("Uso: basename <ruta>", "UBUNTU", true)
+                Triple(p.trimEnd('/').substringAfterLast('/'), "UBUNTU", false)
+            }
+            "chmod" -> {
+                val mode = args.getOrNull(0).orEmpty()
+                val path = args.getOrNull(1).orEmpty()
+                if (mode.isBlank() || path.isBlank()) return@runCatching Triple("Uso: chmod +x <script.sh>", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta inválida: $path", "UBUNTU · POLICY", true)
+                executableScripts.add(formatVPath(vp))
+                Triple("chmod: $mode aplicado a ${formatVPath(vp)} (ejecuta con 'sh $path')", sourceFor(vp), false)
             }
             "export" -> {
                 val joined = args.joinToString(" ")
-                if (!joined.contains('=')) return@runCatching Triple(buildEnvText(), "UBUNTU-SH", false)
+                if (!joined.contains('=')) return@runCatching Triple(buildEnvText(), "UBUNTU", false)
                 val k = joined.substringBefore('=').trim()
                 val v = joined.substringAfter('=').trim().trim('"', '\'')
                 if (k.matches(Regex("""^[A-Za-z_][A-Za-z0-9_]*$"""))) {
                     envVars[k] = v
-                    Triple("export $k=$v", "UBUNTU-SH", false)
-                } else Triple("export: identificador inválido '$k'", "UBUNTU-SH", true)
+                    Triple("export $k=$v", "UBUNTU", false)
+                } else Triple("export: identificador inválido '$k'", "UBUNTU", true)
             }
             "unset" -> {
                 args.forEach { envVars.remove(it) }
-                Triple("", "UBUNTU-SH", false)
+                Triple("", "UBUNTU", false)
             }
             "env", "printenv" -> {
                 val filterKey = args.firstOrNull()
-                if (filterKey != null) Triple(envVars[filterKey].orEmpty(), "UBUNTU-SH", !envVars.containsKey(filterKey))
-                else Triple(buildEnvText(), "UBUNTU-SH", false)
+                if (filterKey != null) Triple(envVars[filterKey].orEmpty(), "UBUNTU", !envVars.containsKey(filterKey))
+                else Triple(buildEnvText(), "UBUNTU", false)
             }
             "alias" -> {
                 val joined = args.joinToString(" ")
                 if (joined.isBlank()) {
-                    Triple(aliases.toSortedMap().entries.joinToString("\n") { "alias ${it.key}='${it.value}'" }, "UBUNTU-SH", false)
+                    Triple(aliases.toSortedMap().entries.joinToString("\n") { "alias ${it.key}='${it.value}'" }, "UBUNTU", false)
                 } else if (joined.contains('=')) {
                     val k = joined.substringBefore('=').trim()
                     val v = joined.substringAfter('=').trim().trim('"', '\'')
                     aliases[k] = v
-                    Triple("alias $k='$v'", "UBUNTU-SH", false)
+                    Triple("alias $k='$v'", "UBUNTU", false)
                 } else {
                     val v = aliases[joined]
-                    if (v != null) Triple("alias $joined='$v'", "UBUNTU-SH", false)
-                    else Triple("alias: $joined no encontrado", "UBUNTU-SH", true)
+                    if (v != null) Triple("alias $joined='$v'", "UBUNTU", false)
+                    else Triple("alias: $joined no encontrado", "UBUNTU", true)
                 }
             }
             "unalias" -> {
                 args.forEach { aliases.remove(it) }
-                Triple("", "UBUNTU-SH", false)
+                Triple("", "UBUNTU", false)
             }
             "ls", "ll", "la" -> {
                 val flags = args.filter { it.startsWith("-") }.joinToString("") +
                     when (cmd) { "ll" -> "la"; "la" -> "a"; else -> "" }
                 val target = args.firstOrNull { !it.startsWith("-") }.orEmpty()
-                Triple(listDirectory(target, showHidden = flags.contains('a'), longFormat = flags.contains('l')), "WORKSPACE", false)
+                val vp = resolveVirtualPath(target) ?: return@runCatching Triple("Ruta inválida: $target", "UBUNTU · POLICY", true)
+                Triple(listDirectoryVirtual(vp, showHidden = flags.contains('a'), longFormat = flags.contains('l')), sourceFor(vp), false)
             }
-            "tree" -> Triple(buildTree(args.firstOrNull().orEmpty()), "WORKSPACE", false)
+            "tree" -> {
+                val target = args.firstOrNull().orEmpty()
+                val vp = resolveVirtualPath(target) ?: return@runCatching Triple("Ruta inválida: $target", "UBUNTU · POLICY", true)
+                Triple(buildTreeVirtual(vp), sourceFor(vp), false)
+            }
             "touch" -> {
-                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: touch <archivo>", "WORKSPACE", true)
-                val target = resolveFromCwd(path) ?: return@runCatching Triple("Ruta fuera del workspace.", "POLICY", true)
-                target.parentFile?.mkdirs()
-                if (!target.exists()) target.writeText("")
-                else target.setLastModified(System.currentTimeMillis())
-                Triple("OK: ${relativeOf(target)}", "WORKSPACE", false)
+                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: touch <archivo>", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                when (vp) {
+                    is VPath.Storage -> {
+                        val existing = storageMount.resolveEntry(vp.relPath)
+                        if (existing == null) {
+                            storageMount.writeText(vp.relPath, "", append = false).getOrElse {
+                                return@runCatching Triple(it.message ?: "Error al crear archivo.", "UBUNTU · STORAGE", true)
+                            }
+                        }
+                        Triple("OK: ${formatVPath(vp)}", "UBUNTU · STORAGE", false)
+                    }
+                    is VPath.Local -> {
+                        vp.file.parentFile?.mkdirs()
+                        if (!vp.file.exists()) vp.file.writeText("") else vp.file.setLastModified(System.currentTimeMillis())
+                        Triple("OK: ${formatVPath(vp)}", "UBUNTU", false)
+                    }
+                }
             }
             "cat" -> {
                 val fileArgs = args.filterNot { it == "-" }
-                if (fileArgs.isEmpty() && stdin != null) Triple(stdin, "WORKSPACE", false)
-                else if (fileArgs.isEmpty()) Triple("Uso: cat <archivo>", "WORKSPACE", true)
+                if (fileArgs.isEmpty() && stdin != null) Triple(stdin, "UBUNTU", false)
+                else if (fileArgs.isEmpty()) Triple("Uso: cat <archivo>", "UBUNTU", true)
                 else {
+                    var srcTag = "UBUNTU"
                     val parts = fileArgs.map { p ->
-                        val f = requireExistingFileCwd(p) ?: return@runCatching Triple("cat: $p: no encontrado", "WORKSPACE", true)
-                        f.readText()
+                        val vp = resolveVirtualPath(p) ?: return@runCatching Triple("cat: ruta inválida: $p", "UBUNTU · POLICY", true)
+                        if (vp is VPath.Storage) srcTag = "UBUNTU · STORAGE"
+                        readTextVirtual(vp).getOrElse { return@runCatching Triple("cat: $p: ${it.message ?: "no encontrado"}", srcTag, true) }
                     }
-                    Triple(parts.joinToString("\n"), "WORKSPACE", false)
+                    Triple(parts.joinToString("\n"), srcTag, false)
                 }
             }
             "head" -> {
                 val (count, rest) = parseLineCountFlag(args, 10)
-                val text = readTextFromArgOrStdin(rest.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: head [-n N] <archivo>", "WORKSPACE", true)
-                Triple(text.lines().take(count.coerceIn(1, 300)).joinToString("\n"), "WORKSPACE", false)
+                val text = readTextFromArgOrStdin(rest.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: head [-n N] <archivo>", "UBUNTU", true)
+                Triple(text.lines().take(count.coerceIn(1, 300)).joinToString("\n"), "UBUNTU", false)
             }
             "tail" -> {
                 val (count, rest) = parseLineCountFlag(args, 10)
-                val text = readTextFromArgOrStdin(rest.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: tail [-n N] <archivo>", "WORKSPACE", true)
-                Triple(text.lines().takeLast(count.coerceIn(1, 300)).joinToString("\n"), "WORKSPACE", false)
+                val text = readTextFromArgOrStdin(rest.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: tail [-n N] <archivo>", "UBUNTU", true)
+                Triple(text.lines().takeLast(count.coerceIn(1, 300)).joinToString("\n"), "UBUNTU", false)
             }
             "wc" -> {
                 val flag = args.firstOrNull { it.startsWith("-") }
                 val fileArg = args.firstOrNull { !it.startsWith("-") }
-                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: wc [-l|-w|-c] <archivo>", "WORKSPACE", true)
+                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: wc [-l|-w|-c] <archivo>", "UBUNTU", true)
                 val lines = if (text.isEmpty()) 0 else text.trimEnd('\n').lines().size
                 val words = if (text.isBlank()) 0 else text.trim().split(Regex("""\s+""")).size
                 val bytes = text.toByteArray(Charsets.UTF_8).size
@@ -482,51 +671,51 @@ class WorkspaceShellEngine(
                     "-c" -> "$bytes"
                     else -> "$lines líneas · $words palabras · $bytes bytes"
                 }
-                Triple(out, "WORKSPACE", false)
+                Triple(out, "UBUNTU", false)
             }
             "sort" -> {
                 val flags = args.filter { it.startsWith("-") }.joinToString("")
                 val fileArg = args.firstOrNull { !it.startsWith("-") }
-                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: sort [-r] [-n] [-u] <archivo>", "WORKSPACE", true)
+                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: sort [-r] [-n] [-u] <archivo>", "UBUNTU", true)
                 var lines = text.lines().filter { it.isNotEmpty() }
                 lines = if (flags.contains('n')) lines.sortedBy { it.trim().toDoubleOrNull() ?: Double.MAX_VALUE } else lines.sorted()
                 if (flags.contains('r')) lines = lines.reversed()
                 if (flags.contains('u')) lines = lines.distinct()
-                Triple(lines.joinToString("\n"), "UBUNTU-SH", false)
+                Triple(lines.joinToString("\n"), "UBUNTU", false)
             }
             "uniq" -> {
                 val countMode = args.contains("-c")
                 val fileArg = args.firstOrNull { !it.startsWith("-") }
-                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: uniq [-c] <archivo>", "WORKSPACE", true)
+                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: uniq [-c] <archivo>", "UBUNTU", true)
                 val lines = text.lines().filter { it.isNotEmpty() }
                 if (!countMode) {
                     val dedup = mutableListOf<String>()
                     lines.forEach { if (dedup.lastOrNull() != it) dedup.add(it) }
-                    Triple(dedup.joinToString("\n"), "UBUNTU-SH", false)
+                    Triple(dedup.joinToString("\n"), "UBUNTU", false)
                 } else {
                     val counts = lines.groupingBy { it }.eachCount()
-                    Triple(counts.entries.joinToString("\n") { "${it.value.toString().padStart(4)} ${it.key}" }, "UBUNTU-SH", false)
+                    Triple(counts.entries.joinToString("\n") { "${it.value.toString().padStart(4)} ${it.key}" }, "UBUNTU", false)
                 }
             }
             "rev" -> {
-                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: rev <archivo>", "UBUNTU-SH", true)
-                Triple(text.lines().joinToString("\n") { it.reversed() }, "UBUNTU-SH", false)
+                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: rev <archivo>", "UBUNTU", true)
+                Triple(text.lines().joinToString("\n") { it.reversed() }, "UBUNTU", false)
             }
             "nl" -> {
-                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: nl <archivo>", "UBUNTU-SH", true)
-                Triple(text.lines().mapIndexed { i, l -> "${(i + 1).toString().padStart(4)}  $l" }.joinToString("\n"), "UBUNTU-SH", false)
+                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: nl <archivo>", "UBUNTU", true)
+                Triple(text.lines().mapIndexed { i, l -> "${(i + 1).toString().padStart(4)}  $l" }.joinToString("\n"), "UBUNTU", false)
             }
             "seq" -> {
                 val start = if (args.size >= 2) args[0].toIntOrNull() ?: 1 else 1
                 val end = (if (args.size >= 2) args[1] else args.getOrNull(0))?.toIntOrNull() ?: 10
                 val safeRange = if (start <= end) (start..minOf(end, start + 200)).toList() else (start downTo maxOf(end, start - 200)).toList()
-                Triple(safeRange.joinToString("\n"), "UBUNTU-SH", false)
+                Triple(safeRange.joinToString("\n"), "UBUNTU", false)
             }
             "tr" -> {
-                val from = args.getOrNull(0) ?: return@runCatching Triple("Uso: tr <de> <a>", "UBUNTU-SH", true)
+                val from = args.getOrNull(0) ?: return@runCatching Triple("Uso: tr <de> <a>", "UBUNTU", true)
                 val to = args.getOrNull(1).orEmpty()
-                val text = stdin ?: return@runCatching Triple("tr requiere entrada por pipe (|).", "UBUNTU-SH", true)
-                Triple(text.replace(from, to), "UBUNTU-SH", false)
+                val text = stdin ?: return@runCatching Triple("tr requiere entrada por pipe (|).", "UBUNTU", true)
+                Triple(text.replace(from, to), "UBUNTU", false)
             }
             "cut" -> {
                 val dIdx = args.indexOf("-d")
@@ -536,24 +725,38 @@ class WorkspaceShellEngine(
                 val fileArg = args.filterIndexed { idx, s ->
                     !s.startsWith("-") && idx != dIdx + 1 && idx != fIdx + 1
                 }.firstOrNull()
-                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: cut -d , -f 1 [archivo]", "UBUNTU-SH", true)
+                val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Uso: cut -d , -f 1 [archivo]", "UBUNTU", true)
                 val out = text.lines().joinToString("\n") { line ->
                     line.split(delim).getOrNull((fieldNum - 1).coerceAtLeast(0)).orEmpty()
                 }
-                Triple(out, "UBUNTU-SH", false)
+                Triple(out, "UBUNTU", false)
             }
             "sed" -> {
-                val expr = args.firstOrNull() ?: return@runCatching Triple("Uso: sed 's/viejo/nuevo/g' [archivo]", "UBUNTU-SH", true)
+                val inPlace = args.firstOrNull() == "-i"
+                val sedArgs = if (inPlace) args.drop(1) else args
+                val expr = sedArgs.firstOrNull() ?: return@runCatching Triple("Uso: sed [-i] 's/viejo/nuevo/g' [archivo]", "UBUNTU", true)
                 val m = Regex("""^s/([^/]*)/([^/]*)/([g]?)$""").find(expr)
-                    ?: return@runCatching Triple("sed soporta: s/viejo/nuevo/[g]", "UBUNTU-SH", true)
+                    ?: return@runCatching Triple("sed soporta: sed [-i] 's/viejo/nuevo/[g]' archivo", "UBUNTU", true)
                 val oldVal = m.groupValues[1]
                 val newVal = m.groupValues[2]
                 val global = m.groupValues[3] == "g"
-                val text = readTextFromArgOrStdin(args.getOrNull(1), stdin) ?: return@runCatching Triple("Falta archivo o pipe.", "UBUNTU-SH", true)
-                val out = text.lines().joinToString("\n") { line ->
-                    if (global) line.replace(oldVal, newVal) else line.replaceFirst(oldVal, newVal)
+                val fileArg = sedArgs.getOrNull(1)
+                if (inPlace) {
+                    if (fileArg == null) return@runCatching Triple("sed -i requiere un archivo.", "UBUNTU", true)
+                    val vp = resolveVirtualPath(fileArg) ?: return@runCatching Triple("Ruta inválida: $fileArg", "UBUNTU · POLICY", true)
+                    val original = readTextVirtual(vp).getOrElse { return@runCatching Triple(it.message ?: "No encontrado.", sourceFor(vp), true) }
+                    val updated = original.lines().joinToString("\n") { line ->
+                        if (global) line.replace(oldVal, newVal) else line.replaceFirst(oldVal, newVal)
+                    }
+                    val msg = writeTextVirtual(vp, updated, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error al guardar.", sourceFor(vp), true) }
+                    Triple("sed -i OK · $msg", sourceFor(vp), false)
+                } else {
+                    val text = readTextFromArgOrStdin(fileArg, stdin) ?: return@runCatching Triple("Falta archivo o pipe.", "UBUNTU", true)
+                    val out = text.lines().joinToString("\n") { line ->
+                        if (global) line.replace(oldVal, newVal) else line.replaceFirst(oldVal, newVal)
+                    }
+                    Triple(out, "UBUNTU", false)
                 }
-                Triple(out, "UBUNTU-SH", false)
             }
             "grep" -> {
                 var ignoreCase = false
@@ -569,7 +772,7 @@ class WorkspaceShellEngine(
                         if ('n' in a) showLineNum = true
                     } else positional.add(a)
                 }
-                val term = positional.firstOrNull() ?: return@runCatching Triple("Uso: grep [-ivcn] <texto> [archivo]", "UBUNTU-SH", true)
+                val term = positional.firstOrNull() ?: return@runCatching Triple("Uso: grep [-rnivc] <texto> [ruta]", "UBUNTU", true)
                 val targetPath = positional.getOrNull(1)
                 if (targetPath == null && stdin != null) {
                     val matched = stdin.lines().mapIndexedNotNull { idx, line ->
@@ -578,104 +781,161 @@ class WorkspaceShellEngine(
                         if (keep) if (showLineNum) "${idx + 1}: $line" else line else null
                     }
                     val out = if (countOnly) "${matched.size}" else if (matched.isEmpty()) "(sin coincidencias)" else matched.joinToString("\n")
-                    Triple(out, "UBUNTU-SH", false)
+                    Triple(out, "UBUNTU", false)
                 } else {
-                    Triple(searchFiles(term, targetPath.orEmpty()), "WORKSPACE", false)
+                    val vp = resolveVirtualPath(targetPath.orEmpty()) ?: return@runCatching Triple("Ruta inválida.", "UBUNTU · POLICY", true)
+                    Triple(searchFilesVirtual(term, vp, ignoreCase = ignoreCase || true), sourceFor(vp), false)
                 }
             }
             "write" -> {
-                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: write <archivo> <contenido>", "WORKSPACE", true)
+                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: write <archivo> <contenido>", "UBUNTU", true)
                 val content = raw.substringAfter(path).trimStart()
-                if (content.isEmpty()) return@runCatching Triple("Contenido vacío.", "WORKSPACE", true)
-                val msg = writeFileFromCwd(path, content, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error", "WORKSPACE", true) }
-                Triple(msg, "WORKSPACE", false)
+                if (content.isEmpty()) return@runCatching Triple("Contenido vacío.", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                val msg = writeTextVirtual(vp, content, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error", sourceFor(vp), true) }
+                Triple(msg, sourceFor(vp), false)
             }
             "append" -> {
-                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: append <archivo> <texto>", "WORKSPACE", true)
+                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: append <archivo> <texto>", "UBUNTU", true)
                 val content = raw.substringAfter(path).trimStart()
-                val msg = writeFileFromCwd(path, content + "\n", append = true).getOrElse { return@runCatching Triple(it.message ?: "Error", "WORKSPACE", true) }
-                Triple(msg, "WORKSPACE", false)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                val msg = writeTextVirtual(vp, content + "\n", append = true).getOrElse { return@runCatching Triple(it.message ?: "Error", sourceFor(vp), true) }
+                Triple(msg, sourceFor(vp), false)
+            }
+            "mkscript" -> {
+                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: mkscript <nombre.sh> <cmd1; cmd2; ...>", "UBUNTU", true)
+                val scriptName = if (path.endsWith(".sh", true)) path else "$path.sh"
+                val rawBody = raw.substringAfter(path).trim()
+                if (rawBody.isEmpty()) return@runCatching Triple("Indica los comandos del script. Ej: mkscript demo.sh echo hola; ls -la", "UBUNTU", true)
+                val lines = buildString {
+                    appendLine("#!/usr/bin/env bash")
+                    appendLine("# Script creado por C.A.P.I.T.A.I.N. Ubuntu 24.04")
+                    rawBody.split(";").map { it.trim() }.filter { it.isNotEmpty() }.forEach { appendLine(it) }
+                }
+                val vp = resolveVirtualPath(scriptName) ?: return@runCatching Triple("Ruta inválida.", "UBUNTU · POLICY", true)
+                val msg = writeTextVirtual(vp, lines, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error al crear script.", sourceFor(vp), true) }
+                executableScripts.add(formatVPath(vp))
+                Triple("Script listo: $msg\nEjecútalo con: sh $scriptName", sourceFor(vp), false)
             }
             "mkdir" -> {
-                val path = args.firstOrNull { !it.startsWith("-") } ?: return@runCatching Triple("Uso: mkdir <carpeta>", "WORKSPACE", true)
-                val target = resolveFromCwd(path) ?: return@runCatching Triple("Ruta fuera del workspace.", "POLICY", true)
-                target.mkdirs()
-                Triple("Carpeta lista: ${relativeOf(target)}", "WORKSPACE", false)
+                val path = args.firstOrNull { !it.startsWith("-") } ?: return@runCatching Triple("Uso: mkdir <carpeta>", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                when (vp) {
+                    is VPath.Storage -> {
+                        val msg = storageMount.createDirectory(vp.relPath).getOrElse { return@runCatching Triple(it.message ?: "Error", "UBUNTU · STORAGE", true) }
+                        Triple(msg, "UBUNTU · STORAGE", false)
+                    }
+                    is VPath.Local -> {
+                        vp.file.mkdirs()
+                        Triple("Carpeta lista: ${relativeOf(vp.file)}", "UBUNTU", false)
+                    }
+                }
             }
             "cp" -> {
                 val srcPath = args.getOrNull(0)
                 val dstPath = args.getOrNull(1)
-                if (srcPath == null || dstPath == null) return@runCatching Triple("Uso: cp <origen> <destino>", "WORKSPACE", true)
-                val src = requireExistingFileCwd(srcPath) ?: return@runCatching Triple("Origen no encontrado.", "WORKSPACE", true)
-                val dst = resolveFromCwd(dstPath) ?: return@runCatching Triple("Destino inválido.", "POLICY", true)
-                dst.parentFile?.mkdirs()
-                src.copyTo(dst, overwrite = true)
-                Triple("Copiado a ${relativeOf(dst)} (${dst.length()} bytes).", "WORKSPACE", false)
+                if (srcPath == null || dstPath == null) return@runCatching Triple("Uso: cp <origen> <destino>", "UBUNTU", true)
+                val srcVp = resolveVirtualPath(srcPath) ?: return@runCatching Triple("Origen inválido.", "UBUNTU · POLICY", true)
+                val dstVp = resolveVirtualPath(dstPath) ?: return@runCatching Triple("Destino inválido.", "UBUNTU · POLICY", true)
+                val text = readTextVirtual(srcVp).getOrElse { return@runCatching Triple("Origen no legible: ${it.message}", sourceFor(srcVp), true) }
+                val msg = writeTextVirtual(dstVp, text, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error al copiar.", sourceFor(dstVp), true) }
+                Triple("Copiado -> $msg", sourceFor(dstVp), false)
             }
             "mv" -> {
                 val srcPath = args.getOrNull(0)
                 val dstPath = args.getOrNull(1)
-                if (srcPath == null || dstPath == null) return@runCatching Triple("Uso: mv <origen> <destino>", "WORKSPACE", true)
-                val src = resolveFromCwd(srcPath) ?: return@runCatching Triple("Origen inválido.", "POLICY", true)
-                val dst = resolveFromCwd(dstPath) ?: return@runCatching Triple("Destino inválido.", "POLICY", true)
-                if (!src.exists() || src == rootDir.canonicalFile) return@runCatching Triple("Origen no encontrado o protegido.", "WORKSPACE", true)
-                dst.parentFile?.mkdirs()
-                src.copyRecursively(dst, overwrite = true)
-                src.deleteRecursively()
-                Triple("Movido a ${relativeOf(dst)}.", "WORKSPACE", false)
+                if (srcPath == null || dstPath == null) return@runCatching Triple("Uso: mv <origen> <destino>", "UBUNTU", true)
+                val srcVp = resolveVirtualPath(srcPath) ?: return@runCatching Triple("Origen inválido.", "UBUNTU · POLICY", true)
+                val dstVp = resolveVirtualPath(dstPath) ?: return@runCatching Triple("Destino inválido.", "UBUNTU · POLICY", true)
+                when {
+                    srcVp is VPath.Local && dstVp is VPath.Local -> {
+                        if (!srcVp.file.exists() || srcVp.file == rootDir.canonicalFile) {
+                            return@runCatching Triple("Origen no encontrado o protegido.", "UBUNTU", true)
+                        }
+                        dstVp.file.parentFile?.mkdirs()
+                        srcVp.file.copyRecursively(dstVp.file, overwrite = true)
+                        srcVp.file.deleteRecursively()
+                        Triple("Movido a ${relativeOf(dstVp.file)}.", "UBUNTU", false)
+                    }
+                    srcVp is VPath.Storage && dstVp is VPath.Storage &&
+                        srcVp.relPath.substringBeforeLast('/', "") == dstVp.relPath.substringBeforeLast('/', "") -> {
+                        val msg = storageMount.rename(srcVp.relPath, dstVp.relPath.substringAfterLast('/'))
+                            .getOrElse { return@runCatching Triple(it.message ?: "Error al mover.", "UBUNTU · STORAGE", true) }
+                        Triple(msg, "UBUNTU · STORAGE", false)
+                    }
+                    else -> {
+                        val text = readTextVirtual(srcVp).getOrElse { return@runCatching Triple("Origen no legible.", sourceFor(srcVp), true) }
+                        writeTextVirtual(dstVp, text, append = false).getOrElse { return@runCatching Triple(it.message ?: "Error al escribir destino.", sourceFor(dstVp), true) }
+                        deleteVirtual(srcVp)
+                        Triple("Movido a ${formatVPath(dstVp)}.", sourceFor(dstVp), false)
+                    }
+                }
             }
             "rm" -> {
-                val path = args.firstOrNull { !it.startsWith("-") } ?: return@runCatching Triple("Uso: rm <archivo_o_carpeta>", "WORKSPACE", true)
-                val target = resolveFromCwd(path) ?: return@runCatching Triple("Ruta fuera del workspace.", "POLICY", true)
-                if (target == rootDir.canonicalFile || !target.exists()) return@runCatching Triple("No existe o está protegido: $path", "WORKSPACE", true)
-                target.deleteRecursively()
-                Triple("Eliminado: ${relativeOf(target)}", "WORKSPACE", false)
+                val path = args.firstOrNull { !it.startsWith("-") } ?: return@runCatching Triple("Uso: rm <archivo_o_carpeta>", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta fuera del entorno Ubuntu.", "UBUNTU · POLICY", true)
+                val msg = deleteVirtual(vp).getOrElse { return@runCatching Triple(it.message ?: "No se pudo eliminar.", sourceFor(vp), true) }
+                Triple(msg, sourceFor(vp), false)
             }
             "find" -> {
-                val pattern = args.firstOrNull()?.lowercase().orEmpty()
-                val matches = rootDir.walkTopDown()
-                    .filter { it != rootDir && it != historyFile && (pattern.isEmpty() || it.name.lowercase().contains(pattern)) }
-                    .take(80)
-                    .map { relativeOf(it) + if (it.isDirectory) "/" else "" }
-                    .toList()
-                Triple(if (matches.isEmpty()) "Sin coincidencias." else matches.joinToString("\n"), "WORKSPACE", false)
+                val firstArg = args.getOrNull(0).orEmpty()
+                val secondArg = args.getOrNull(1)
+                val (targetVp, pattern) = if (firstArg.startsWith("/") || firstArg.startsWith("~/") || firstArg == "." || firstArg == "storage") {
+                    (resolveVirtualPath(firstArg) ?: return@runCatching Triple("Ruta inválida.", "UBUNTU · POLICY", true)) to secondArg.orEmpty().lowercase()
+                } else {
+                    (resolveVirtualPath("") ?: VPath.Local(rootDir.canonicalFile)) to firstArg.lowercase()
+                }
+                Triple(findVirtual(targetVp, pattern), sourceFor(targetVp), false)
             }
             "stat" -> {
-                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: stat <ruta>", "WORKSPACE", true)
-                val target = resolveFromCwd(path) ?: return@runCatching Triple("Ruta inválida.", "POLICY", true)
-                if (!target.exists()) return@runCatching Triple("No existe: $path", "WORKSPACE", true)
+                val path = args.firstOrNull() ?: return@runCatching Triple("Uso: stat <ruta>", "UBUNTU", true)
+                val vp = resolveVirtualPath(path) ?: return@runCatching Triple("Ruta inválida.", "UBUNTU · POLICY", true)
                 val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
-                Triple("Ruta: ${relativeOf(target)}\nTipo: ${if (target.isDirectory) "directorio" else "archivo"}\nTamaño: ${target.length()} bytes\nModificado: ${fmt.format(Date(target.lastModified()))}", "WORKSPACE", false)
+                when (vp) {
+                    is VPath.Storage -> {
+                        val e = storageMount.resolveEntry(vp.relPath) ?: return@runCatching Triple("No existe: $path", "UBUNTU · STORAGE", true)
+                        Triple("Ruta: ${formatVPath(vp)}\nTipo: ${if (e.isDirectory) "directorio" else "archivo"}\nMIME: ${e.mimeType}\nTamaño: ${e.sizeBytes} bytes\nModificado: ${fmt.format(Date(e.lastModified))}", "UBUNTU · STORAGE", false)
+                    }
+                    is VPath.Local -> {
+                        if (!vp.file.exists()) return@runCatching Triple("No existe: $path", "UBUNTU", true)
+                        Triple("Ruta: ${relativeOf(vp.file)}\nTipo: ${if (vp.file.isDirectory) "directorio" else "archivo"}\nTamaño: ${vp.file.length()} bytes\nModificado: ${fmt.format(Date(vp.file.lastModified()))}", "UBUNTU", false)
+                    }
+                }
             }
             "du" -> {
                 val files = rootDir.walkTopDown().filter { it.isFile && it != historyFile }.toList()
                 val total = files.sumOf { it.length() }
                 val biggest = files.sortedByDescending { it.length() }.take(6)
                     .joinToString("\n") { "  ${formatBytes(it.length()).padStart(9)}  ${relativeOf(it)}" }
-                Triple("Workspace: ${files.size} archivos · ${formatBytes(total)}\n$biggest", "WORKSPACE", false)
+                Triple("Ubuntu Workspace: ${files.size} archivos · ${formatBytes(total)}\n$biggest", "UBUNTU", false)
             }
             "sh", "bash", "source" -> {
-                val scriptPath = args.firstOrNull() ?: return@runCatching Triple("Uso: sh <script.sh>", "SCRIPT", true)
-                val file = requireExistingFileCwd(scriptPath) ?: return@runCatching Triple("Script no encontrado: $scriptPath", "SCRIPT", true)
-                runShellScript(file.readLines(), allowShizuku)
+                val scriptPath = args.firstOrNull() ?: return@runCatching Triple("Uso: sh <script.sh>", "UBUNTU", true)
+                val vp = resolveVirtualPath(scriptPath) ?: return@runCatching Triple("Ruta inválida: $scriptPath", "UBUNTU · POLICY", true)
+                val content = readTextVirtual(vp).getOrElse { return@runCatching Triple("Script no encontrado: $scriptPath", sourceFor(vp), true) }
+                runShellScript(content.lines(), allowShizuku, sourceFor(vp))
             }
             "curl" -> executeCurl(args)
             "apt" -> handleAptCommand(args)
             "sha256", "hash" -> {
                 val arg = args.joinToString(" ")
                 val text = if (arg.isBlank() && stdin != null) stdin else arg
-                if (text.isBlank()) return@runCatching Triple("Uso: hash <archivo_o_texto>", "LOCAL", true)
-                val maybeFile = resolveFromCwd(text)?.takeIf { it.isFile }
-                val bytes = maybeFile?.readBytes() ?: text.toByteArray(Charsets.UTF_8)
-                Triple("SHA-256:\n${sha256Hex(bytes)}", "UBUNTU-SH", false)
+                if (text.isBlank()) return@runCatching Triple("Uso: hash <archivo_o_texto>", "UBUNTU", true)
+                val vp = resolveVirtualPath(text)
+                val bytes = when {
+                    vp is VPath.Storage -> storageMount.readBytes(vp.relPath).getOrNull()
+                    vp is VPath.Local && vp.file.isFile -> vp.file.readBytes()
+                    else -> null
+                } ?: text.toByteArray(Charsets.UTF_8)
+                Triple("SHA-256:\n${sha256Hex(bytes)}", "UBUNTU", false)
             }
             "base64" -> {
                 val mode = args.firstOrNull()?.lowercase()
                 val payload = args.drop(1).joinToString(" ").ifBlank { stdin.orEmpty() }
                 when (mode) {
-                    "enc", "-e" -> Triple(Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP), "UBUNTU-SH", false)
-                    "dec", "-d" -> Triple(String(Base64.decode(payload.trim(), Base64.DEFAULT), Charsets.UTF_8), "UBUNTU-SH", false)
-                    else -> Triple("Uso: base64 enc|dec <texto>", "UBUNTU-SH", true)
+                    "enc", "-e" -> Triple(Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP), "UBUNTU", false)
+                    "dec", "-d" -> Triple(String(Base64.decode(payload.trim(), Base64.DEFAULT), Charsets.UTF_8), "UBUNTU", false)
+                    else -> Triple("Uso: base64 enc|dec <texto>", "UBUNTU", true)
                 }
             }
             "calc" -> {
@@ -683,55 +943,55 @@ class WorkspaceShellEngine(
                 SafeMathEvaluator.evaluate(expr).fold(
                     onSuccess = { v ->
                         val formatted = if (v == v.toLong().toDouble()) v.toLong().toString() else String.format(Locale.US, "%.6f", v).trimEnd('0').trimEnd('.')
-                        Triple("$expr = $formatted", "UBUNTU-SH", false)
+                        Triple("$expr = $formatted", "UBUNTU", false)
                     },
-                    onFailure = { e -> Triple(e.message ?: "Error de cálculo.", "UBUNTU-SH", true) }
+                    onFailure = { e -> Triple(e.message ?: "Error de cálculo.", "UBUNTU", true) }
                 )
             }
             "json" -> {
-                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: json <archivo.json> [ruta.clave]", "WORKSPACE", true)
+                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: json <archivo.json> [ruta.clave]", "UBUNTU", true)
                 val keyPath = if (args.firstOrNull() != null && stdin == null) args.getOrNull(1).orEmpty() else args.firstOrNull().orEmpty()
-                Triple(queryJson(text, keyPath), "WORKSPACE", false)
+                Triple(queryJson(text, keyPath), "UBUNTU", false)
             }
             "csv" -> {
-                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: csv <archivo.csv>", "WORKSPACE", true)
-                Triple(summarizeCsv(text), "WORKSPACE", false)
+                val text = readTextFromArgOrStdin(args.firstOrNull(), stdin) ?: return@runCatching Triple("Uso: csv <archivo.csv>", "UBUNTU", true)
+                Triple(summarizeCsv(text), "UBUNTU", false)
             }
             "zip" -> {
                 val outPath = args.getOrNull(0)
                 val srcPath = args.getOrNull(1)
-                if (outPath == null || srcPath == null) return@runCatching Triple("Uso: zip <destino.zip> <origen>", "WORKSPACE", true)
-                Triple(zipPath(outPath, srcPath), "WORKSPACE", false)
+                if (outPath == null || srcPath == null) return@runCatching Triple("Uso: zip <destino.zip> <origen>", "UBUNTU", true)
+                Triple(zipPath(outPath, srcPath), "UBUNTU", false)
             }
             "unzip" -> {
-                val zipPath = args.getOrNull(0) ?: return@runCatching Triple("Uso: unzip <archivo.zip> [destino]", "WORKSPACE", true)
-                Triple(unzipPath(zipPath, args.getOrNull(1).orEmpty()), "WORKSPACE", false)
+                val zipPath = args.getOrNull(0) ?: return@runCatching Triple("Uso: unzip <archivo.zip> [destino]", "UBUNTU", true)
+                Triple(unzipPath(zipPath, args.getOrNull(1).orEmpty()), "UBUNTU", false)
             }
-            "sysinfo" -> Triple(buildSysInfoText(), "UBUNTU-24.04", false)
+            "sysinfo" -> Triple(buildSysInfoText(), "UBUNTU", false)
             "ubuntu", "termux" -> {
-                if (args.firstOrNull()?.lowercase() == "setup") Triple(generateUbuntuBridgeScript(), "UBUNTU-BRIDGE", false)
-                else Triple(buildUbuntuStatusReport(), "UBUNTU-BRIDGE", false)
+                if (args.firstOrNull()?.lowercase() == "setup") Triple(generateUbuntuBridgeScript(), "UBUNTU", false)
+                else Triple(buildUbuntuStatusReport(), "UBUNTU", false)
             }
             "playbooks" -> {
                 val list = listPlaybooks()
-                if (list.isEmpty()) Triple("Sin playbooks guardados.", "PLAYBOOK", false)
-                else Triple(list.joinToString("\n") { "- ${it.id}: ${it.name} (${it.stepsCount} pasos) — ${it.description}" }, "PLAYBOOK", false)
+                if (list.isEmpty()) Triple("Sin playbooks guardados.", "UBUNTU", false)
+                else Triple(list.joinToString("\n") { "- ${it.id}: ${it.name} (${it.stepsCount} pasos) — ${it.description}" }, "UBUNTU", false)
             }
             "history" -> {
                 val hist = getHistory()
-                if (hist.isEmpty()) Triple("Historial vacío.", "UBUNTU-SH", false)
-                else Triple(hist.mapIndexed { idx, line -> "${idx + 1}. $line" }.joinToString("\n"), "UBUNTU-SH", false)
+                if (hist.isEmpty()) Triple("Historial vacío.", "UBUNTU", false)
+                else Triple(hist.mapIndexed { idx, line -> "${idx + 1}. $line" }.joinToString("\n"), "UBUNTU", false)
             }
             "clear" -> Triple("", "CLEAR", false)
-            "run" -> Triple("Usa la pestaña Playbooks o pide por voz 'ejecuta playbook <id>'.", "PLAYBOOK", false)
-            else -> Triple("Comando no reconocido. Escribe 'help'.", "UBUNTU-SH", true)
+            "run" -> Triple("Usa la pestaña Playbooks o pide por voz 'ejecuta playbook <id>'.", "UBUNTU", false)
+            else -> Triple("Comando no reconocido en Ubuntu. Escribe 'help'.", "UBUNTU", true)
         }
-    }.getOrElse { err -> Triple(err.message ?: "Error al ejecutar $cmd.", "UBUNTU-SH", true) }
+    }.getOrElse { err -> Triple(err.message ?: "Error al ejecutar $cmd.", "UBUNTU", true) }
 
-    private suspend fun runShellScript(lines: List<String>, allowShizuku: Boolean): Triple<String, String, Boolean> {
+    private suspend fun runShellScript(lines: List<String>, allowShizuku: Boolean, sourceTag: String = "UBUNTU"): Triple<String, String, Boolean> {
         val output = mutableListOf<String>()
         var anyError = false
-        for (rawLine in lines.take(80)) {
+        for (rawLine in lines.take(120)) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             val res = executeChain(line, allowShizuku)
@@ -741,21 +1001,21 @@ class WorkspaceShellEngine(
                 break
             }
         }
-        return Triple(output.joinToString("\n"), "SCRIPT", anyError)
+        return Triple(output.joinToString("\n"), sourceTag, anyError)
     }
 
     private fun executeCurl(args: List<String>): Triple<String, String, Boolean> {
-        val url = args.firstOrNull { !it.startsWith("-") } ?: return Triple("Uso: curl https://ejemplo.com", "CURL", true)
+        val url = args.firstOrNull { !it.startsWith("-") } ?: return Triple("Uso: curl https://ejemplo.com", "UBUNTU", true)
         if (!url.startsWith("https://", ignoreCase = true)) {
-            return Triple("curl: solo se permiten URLs https:// por seguridad.", "POLICY", true)
+            return Triple("curl: solo se permiten URLs https:// por seguridad.", "UBUNTU · POLICY", true)
         }
         return runCatching {
             val req = Request.Builder().url(url).header("User-Agent", "CAPITAIN-UbuntuShell/2.0").get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                Triple("HTTP ${resp.code}\n${body.take(4000)}", "CURL", !resp.isSuccessful)
+                Triple("HTTP ${resp.code}\n${body.take(4000)}", "UBUNTU", !resp.isSuccessful)
             }
-        }.getOrElse { err -> Triple("curl: ${err.message ?: "error de red"}", "CURL", true) }
+        }.getOrElse { err -> Triple("curl: ${err.message ?: "error de red"}", "UBUNTU", true) }
     }
 
     private fun handleAptCommand(args: List<String>): Triple<String, String, Boolean> {
@@ -763,47 +1023,47 @@ class WorkspaceShellEngine(
         val manifestFile = File(rootDir, ".ubuntu/manifest.json")
         val manifest = runCatching { JSONObject(manifestFile.readText()) }.getOrNull()
         return when (sub) {
-            "update" -> Triple("Índice local Ubuntu 24.04 (compilado en APK) sincronizado. Todos los paquetes built-in están al día.", "APT", false)
+            "update" -> Triple("Índice local Ubuntu 24.04 (compilado en APK) sincronizado. Todos los paquetes integrados están al día.", "UBUNTU", false)
             "list", "" -> {
-                val sb = StringBuilder("Paquetes compilados en el APK (Ubuntu 24.04 Userland):\n")
+                val sb = StringBuilder("Paquetes compilados en el APK (Ubuntu 24.04 LTS):\n")
                 val builtins = manifest?.optJSONArray("builtin_packages") ?: JSONArray()
                 for (i in 0 until builtins.length()) {
                     val obj = builtins.optJSONObject(i) ?: continue
                     sb.appendLine("  [✓] ${obj.optString("name")} (${obj.optString("version")}) — ${obj.optString("commands")}")
                 }
-                sb.appendLine("\nPaquetes ARM64 nativos (requieren Termux + PRoot via 'ubuntu setup'):")
+                sb.appendLine("\nPaquetes binarios ARM64 nativos (requieren Termux + PRoot vía 'ubuntu setup'):")
                 val ext = manifest?.optJSONArray("termux_proot_packages") ?: JSONArray()
                 for (i in 0 until ext.length()) {
                     val obj = ext.optJSONObject(i) ?: continue
                     sb.appendLine("  [ ] ${obj.optString("name")} — ${obj.optString("note")}")
                 }
-                Triple(sb.toString().trim(), "APT", false)
+                Triple(sb.toString().trim(), "UBUNTU", false)
             }
             "install" -> {
-                val pkg = args.getOrNull(1)?.lowercase() ?: return Triple("Uso: apt install <paquete>", "APT", true)
+                val pkg = args.getOrNull(1)?.lowercase() ?: return Triple("Uso: apt install <paquete>", "UBUNTU", true)
                 Triple(
-                    "Android W^X no permite descargar ni ejecutar binarios ELF externos dentro del APK.\nPara instalar '$pkg' nativo en Ubuntu 24.04 real:\n1) Ejecuta 'ubuntu setup'\n2) En Termux corre: proot-distro login ubuntu && apt install -y $pkg",
-                    "APT",
+                    "Android W^X prohíbe descargar y ejecutar binarios ELF externos dentro del APK.\nPara instalar '$pkg' nativo en Ubuntu ARM64:\n1) Ejecuta 'ubuntu setup'\n2) En Termux corre: proot-distro login ubuntu && apt install -y $pkg",
+                    "UBUNTU",
                     false
                 )
             }
-            else -> Triple("Uso: apt list | apt update | apt install <paquete>", "APT", true)
+            else -> Triple("Uso: apt list | apt update | apt install <paquete>", "UBUNTU", true)
         }
     }
 
     private suspend fun buildNeofetch(): String {
         val env = getEnvironmentSnapshot()
         return buildString {
-            appendLine("            .-/+oossssoo+/-.               capitain@ubuntu-s20")
-            appendLine("        `:+ssssssssssssssssss+:`           -------------------")
-            appendLine("      -+ssssssssssssssssssyyssss+-         OS: Ubuntu ${env.ubuntuLayerVersion} (Compiled Layer)")
+            appendLine("            .-/+oossssoo+/-.               capitain@ubuntu")
+            appendLine("        `:+ssssssssssssssssss+:`           ---------------")
+            appendLine("      -+ssssssssssssssssssyyssss+-         OS: Ubuntu ${env.ubuntuLayerVersion} (fuente única)")
             appendLine("    .ossssssssssssssssssdMMMNysssso.       Host: ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("   /ssssssssssshdmmNNmmyNMMMMhssssss/      Kernel: Linux ${env.kernelRelease} (${env.architecture})")
-            appendLine("  +ssssssssshmydMMMMMMMNddddyssssssss+     Shell: capitain-sh 2.0 (${ShellPolicyGuard.allBuiltinNames().size} cmds)")
-            appendLine(" /sssssssshNMMMyhhyyyyhmNMMMNhssssssss/    CPU: ${env.cpuCores} cores")
+            appendLine("  +ssssssssshmydMMMMMMMNddddyssssssss+     Shell: ubuntu-sh (${ShellPolicyGuard.allBuiltinNames().size} cmds)")
+            appendLine(" /sssssssshNMMMyhhyyyyhmNMMMNhssssssss/    CPU: ${env.cpuCores} cores · CWD: ${env.currentDir}")
             appendLine(".ssssssssdMMMNhsssssssssshNMMMdssssssss.   RAM: ${env.ramAvailableMb} MB libre / ${env.ramTotalMb} MB")
-            appendLine("+sssshhhyNMMNyssssssssssssyNMMMysssssss+   Disk: ${String.format(Locale.US, "%.1f GB libre", env.diskFreeGb)}")
-            appendLine("ossyNMMMNyMMhsssssssssssssshmmmhssssssso   Shizuku: ${if (env.shizukuConnected) "UID ${env.shizukuUid}" else "off"} · Termux: ${if (env.termuxInstalled) env.termuxVersion else "no"}")
+            appendLine("+sssshhhyNMMNyssssssssssssyNMMMysssssss+   Storage: ${if (env.mountedStorageReady) "/mnt/storage (${env.mountedStorageName})" else "sin montar"}")
+            appendLine("ossyNMMMNyMMhsssssssssssssshmmmhssssssso   Android bridge: ${if (env.shizukuConnected) "UID ${env.shizukuUid}" else "off"} · Termux: ${if (env.termuxInstalled) env.termuxVersion else "no"}")
         }.trimEnd()
     }
 
@@ -819,9 +1079,99 @@ class WorkspaceShellEngine(
 
     private fun readTextFromArgOrStdin(fileArg: String?, stdin: String?): String? {
         if (fileArg != null && fileArg != "-") {
-            return requireExistingFileCwd(fileArg)?.readText()
+            val vp = resolveVirtualPath(fileArg) ?: return null
+            return readTextVirtual(vp).getOrNull()
         }
         return stdin
+    }
+
+    private fun readTextVirtual(vp: VPath): Result<String> = when (vp) {
+        is VPath.Storage -> storageMount.readText(vp.relPath)
+        is VPath.Local -> runCatching {
+            require(vp.file.exists() && vp.file.isFile) { "no encontrado" }
+            require(vp.file.length() <= maxFileBytes) { "supera 500 KB" }
+            vp.file.readText(Charsets.UTF_8)
+        }
+    }
+
+    private fun writeTextVirtual(vp: VPath, content: String, append: Boolean): Result<String> = when (vp) {
+        is VPath.Storage -> storageMount.writeText(vp.relPath, content, append)
+        is VPath.Local -> writeFileFromCwd(relativeOf(vp.file), content, append)
+    }
+
+    private fun deleteVirtual(vp: VPath): Result<String> = when (vp) {
+        is VPath.Storage -> storageMount.delete(vp.relPath)
+        is VPath.Local -> runCatching {
+            if (vp.file == rootDir.canonicalFile || !vp.file.exists()) {
+                throw IllegalArgumentException("No existe o está protegido: ${relativeOf(vp.file)}")
+            }
+            vp.file.deleteRecursively()
+            "Eliminado: ${relativeOf(vp.file)}"
+        }
+    }
+
+    private fun listDirectoryVirtual(vp: VPath, showHidden: Boolean, longFormat: Boolean): String = when (vp) {
+        is VPath.Storage -> {
+            if (!storageMount.getMountInfo().isMounted) return "/mnt/storage no está montado. Pulsa 'Montar carpeta' en la pestaña Workspace."
+            val fmt = SimpleDateFormat("MMM dd HH:mm", Locale.ROOT)
+            val items = storageMount.listChildren(vp.relPath).filter { showHidden || !it.name.startsWith(".") }
+            if (items.isEmpty()) return "(directorio vacío)"
+            items.joinToString("\n") { e ->
+                if (longFormat) {
+                    val perms = if (e.isDirectory) "drwxr-xr-x" else "-rw-r--r--"
+                    "$perms  ${formatBytes(if (e.isDirectory) 0 else e.sizeBytes).padStart(8)}  ${fmt.format(Date(e.lastModified))}  ${e.name}${if (e.isDirectory) "/" else ""}"
+                } else {
+                    val kind = if (e.isDirectory) "DIR " else "FILE"
+                    "$kind  ${formatBytes(if (e.isDirectory) 0 else e.sizeBytes).padStart(8)}  ${e.name}${if (e.isDirectory) "/" else ""}"
+                }
+            }
+        }
+        is VPath.Local -> listDirectory(relativeOf(vp.file), showHidden, longFormat)
+    }
+
+    private fun buildTreeVirtual(vp: VPath): String = when (vp) {
+        is VPath.Storage -> {
+            if (!storageMount.getMountInfo().isMounted) return "/mnt/storage no está montado."
+            val entries = storageMount.walkEntries(vp.relPath, maxItems = 120)
+            if (entries.isEmpty()) return "${formatVPath(vp)}/ (vacío)"
+            buildString {
+                appendLine("${formatVPath(vp)}/")
+                entries.forEach { e ->
+                    val depth = e.relativePath.removePrefix(vp.relPath).trim('/').count { it == '/' }
+                    val indent = "  ".repeat(depth)
+                    appendLine("$indent|-- ${e.name}${if (e.isDirectory) "/" else " (${formatBytes(e.sizeBytes)})"}")
+                }
+            }.trim()
+        }
+        is VPath.Local -> buildTree(relativeOf(vp.file))
+    }
+
+    private fun findVirtual(vp: VPath, pattern: String): String = when (vp) {
+        is VPath.Storage -> {
+            if (!storageMount.getMountInfo().isMounted) return "/mnt/storage no está montado."
+            val matches = storageMount.walkEntries(vp.relPath, maxItems = 200)
+                .filter { pattern.isEmpty() || it.name.lowercase().contains(pattern) }
+                .take(80)
+                .map { "/mnt/storage/${it.relativePath}" + if (it.isDirectory) "/" else "" }
+            if (matches.isEmpty()) "Sin coincidencias en /mnt/storage." else matches.joinToString("\n")
+        }
+        is VPath.Local -> {
+            val matches = vp.file.walkTopDown()
+                .filter { it != rootDir && it != historyFile && (pattern.isEmpty() || it.name.lowercase().contains(pattern)) }
+                .take(80)
+                .map { relativeOf(it) + if (it.isDirectory) "/" else "" }
+                .toList()
+            if (matches.isEmpty()) "Sin coincidencias." else matches.joinToString("\n")
+        }
+    }
+
+    private fun searchFilesVirtual(term: String, vp: VPath, ignoreCase: Boolean): String = when (vp) {
+        is VPath.Storage -> {
+            if (!storageMount.getMountInfo().isMounted) return "/mnt/storage no está montado."
+            val hits = storageMount.searchText(term, vp.relPath, ignoreCase = ignoreCase)
+            if (hits.isEmpty()) "Sin coincidencias para '$term' en /mnt/storage." else hits.joinToString("\n")
+        }
+        is VPath.Local -> searchFiles(term, relativeOf(vp.file))
     }
 
     private fun resolveFromCwd(relativePath: String): File? {
@@ -1072,15 +1422,15 @@ class WorkspaceShellEngine(
     private suspend fun buildUbuntuStatusReport(): String {
         val env = getEnvironmentSnapshot()
         return buildString {
-            appendLine("Ubuntu ${env.ubuntuLayerVersion} en C.A.P.I.T.A.I.N.:")
-            appendLine("- Capa compilada en APK (.ubuntu/): ACTIVA (${ShellPolicyGuard.allBuiltinNames().size} comandos GNU/Ubuntu)")
-            appendLine("- Shell avanzada: pipes (|), encadenamiento (&&, ||, ;), redirección (>, >>), \$VARS, alias, scripts .sh y HTTPS curl")
+            appendLine("Ubuntu ${env.ubuntuLayerVersion} — Fuente única de terminal en C.A.P.I.T.A.I.N.:")
+            appendLine("- Capa compilada en APK (.ubuntu/): ACTIVA (${ShellPolicyGuard.allBuiltinNames().size} comandos)")
+            appendLine("- Almacenamiento real (/mnt/storage): ${if (env.mountedStorageReady) "MONTADO (${env.mountedStorageName})" else "sin montar (pulsa 'Montar carpeta')"}")
+            appendLine("- Shell avanzada: pipes (|), cadenas (&&, ||, ;), redirección (>, >>), \$VARS, alias, sed -i, mkscript, sh/bash/source y curl HTTPS")
             appendLine("- Directorio actual: ${env.currentDir}")
-            appendLine("- Shizuku real Android: ${if (env.shizukuConnected) "CONECTADO (UID ${env.shizukuUid})" else "desconectado"}")
+            appendLine("- Puente Android (Shizuku): ${if (env.shizukuConnected) "CONECTADO (UID ${env.shizukuUid})" else "desconectado"}")
             appendLine("- Termux (Ubuntu ARM64 nativo PRoot): ${if (env.termuxInstalled) "DETECTADO (${env.termuxVersion})" else "no instalado"}")
-            appendLine("- Bootstrap compilado: scripts/setup_ubuntu_termux.sh listo offline")
             appendLine()
-            appendLine("Nota técnica: Por seguridad W^X de Android, los binarios ELF de Linux completos se ejecutan vía Termux+PRoot ('ubuntu setup'), mientras que toda la capa de shell Ubuntu/GNU de C.A.P.I.T.A.I.N. ya viene compilada e integrada en este APK.")
+            appendLine("Verificación real: Esta compilación empaqueta el entorno Ubuntu/GNU en Kotlin + assets/ubuntu/ y monta tu almacenamiento real vía SAF (sin permisos invasivos). Por seguridad W^X de Android, los binarios ELF nativos (python3, git, gcc) requieren Termux + PRoot ('ubuntu setup').")
         }.trim()
     }
 
@@ -1178,15 +1528,15 @@ class WorkspaceShellEngine(
     }
 
     private fun buildHelpText(): String = buildString {
-        appendLine("Ubuntu 24.04 Shell Avanzado (compilado en APK):")
-        appendLine("  Sintaxis: cmd1 | cmd2   cmd1 && cmd2   cmd1 || cmd2   cmd1 ; cmd2")
-        appendLine("            cmd > archivo   cmd >> archivo   \$VAR   export K=V   alias")
-        appendLine("  Sistema:  neofetch | ubuntu | apt list | apt install <pkg> | sysinfo | motd")
-        appendLine("  Archivos: cd | pwd | ls [-la] | ll | la | tree | touch | mkdir | cp | mv | rm | find | stat | du")
-        appendLine("  Texto:    cat | head [-n N] | tail [-n N] | grep [-ivcn] | wc [-lwc] | sort [-rnu] | uniq [-c] | cut | tr | sed | rev | nl | seq")
-        appendLine("  Scripts:  sh scripts/hello_pipeline.sh | source <arch.sh> | curl https://...")
-        appendLine("  Datos:    calc <expr> | json <arch> [clave] | csv <arch> | hash | base64 enc|dec | zip | unzip")
-        appendLine("  Android (Shizuku): df -h | free -m | ps | dumpsys battery | getprop | ip addr | logcat -d -t 25")
+        appendLine("Ubuntu 24.04 LTS — Fuente única de terminal:")
+        appendLine("  Sintaxis:  cmd1 | cmd2   cmd1 && cmd2   cmd1 || cmd2   cmd1 ; cmd2   >  >>  \$VAR  alias")
+        appendLine("  Storage:   mount | umount | cd /mnt/storage | find /mnt/storage <txt> | grep <txt> /mnt/storage")
+        appendLine("  Archivos:  cd | pwd | ls [-la] | ll | la | tree | touch | mkdir | cp | mv | rm | stat | du")
+        appendLine("  Scripts:   mkscript <nom.sh> <cmd1; cmd2> | chmod +x <arch> | sh <arch.sh> | source <arch.sh>")
+        appendLine("  Edición:   write | append | sed [-i] 's/viejo/nuevo/g' <arch> | cat | head | tail | wc | sort | uniq | cut | tr | rev | nl | seq")
+        appendLine("  Sistema:   neofetch | ubuntu | apt list | apt install <pkg> | sysinfo | motd | curl https://...")
+        appendLine("  Datos:     calc | json | csv | hash | base64 enc|dec | zip | unzip | playbooks | history")
+        appendLine("  Android:   df -h | free -m | ps | dumpsys battery | getprop | ip addr | logcat -d -t 25 (vía Shizuku)")
     }.trim()
 
     private fun requireExistingFile(relativePath: String): File? {

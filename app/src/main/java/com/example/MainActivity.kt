@@ -533,7 +533,9 @@ private fun CapitainRoot(
                                     onRunPlaybook = { viewModel.runPlaybook(it) },
                                     onCreatePlaybook = { id, name, desc, cmds -> viewModel.createPlaybook(id, name, desc, cmds) },
                                     commandHistory = shellHistory,
-                                    onGetSuggestions = { viewModel.getShellSuggestions(it) }
+                                    onGetSuggestions = { viewModel.getShellSuggestions(it) },
+                                    onMountStorage = { viewModel.mountDeviceStorage(it) },
+                                    onUnmountStorage = { viewModel.unmountDeviceStorage() }
                                 )
                             }
                             AppDestination.AGENDA -> AgendaToolsScreen(

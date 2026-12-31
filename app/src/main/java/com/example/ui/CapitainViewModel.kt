@@ -1081,14 +1081,24 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val storageBrowserPrefix = "__storage__"
+
     fun refreshShellWorkspace(dir: String = _uiState.value.workspaceDir) {
         viewModelScope.launch {
             val env = shell.getEnvironmentSnapshot()
-            val files = shell.listFiles(dir)
+            val files = if (dir.startsWith(storageBrowserPrefix) && env.mountedStorageReady) {
+                val rel = dir.removePrefix(storageBrowserPrefix).trimStart('/')
+                shell.listStorageBrowser(rel).map {
+                    it.copy(relativePath = if (it.relativePath.isBlank()) storageBrowserPrefix else "$storageBrowserPrefix/${it.relativePath}")
+                }
+            } else {
+                shell.listFiles(dir.removePrefix(storageBrowserPrefix).trimStart('/'))
+            }
+            val safeDir = if (dir.startsWith(storageBrowserPrefix) && !env.mountedStorageReady) "" else dir
             val playbooks = shell.listPlaybooks()
             _uiState.value = _uiState.value.copy(
                 shellEnv = env,
-                workspaceDir = dir,
+                workspaceDir = safeDir,
                 workspaceFiles = files,
                 playbooks = playbooks
             )
@@ -1123,11 +1133,64 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
 
     fun getShellSuggestions(prefix: String): List<String> = shell.getAutocompleteSuggestions(prefix)
 
+    fun mountDeviceStorage(uri: android.net.Uri) {
+        viewModelScope.launch {
+            shell.mountDeviceStorage(uri).fold(
+                onSuccess = { info ->
+                    val entry = TerminalEntry(
+                        id = System.nanoTime(),
+                        command = "mount /mnt/storage",
+                        output = "Almacenamiento montado en /mnt/storage (${info.displayName}).\nYa puedes usar: cd /mnt/storage, ls -la, find, grep, sed -i, mkscript y sh.",
+                        source = "UBUNTU · STORAGE",
+                        isError = false,
+                        durationMs = 1L
+                    )
+                    _uiState.value = _uiState.value.copy(
+                        terminalEntries = (_uiState.value.terminalEntries + entry).takeLast(80),
+                        statusMessage = "Ubuntu montó /mnt/storage (${info.displayName})."
+                    )
+                    refreshShellWorkspace(storageBrowserPrefix)
+                },
+                onFailure = { err ->
+                    _uiState.value = _uiState.value.copy(statusMessage = err.message ?: "No se pudo montar la carpeta.")
+                }
+            )
+        }
+    }
+
+    fun unmountDeviceStorage() {
+        viewModelScope.launch {
+            val msg = shell.unmountDeviceStorage()
+            val entry = TerminalEntry(
+                id = System.nanoTime(),
+                command = "umount /mnt/storage",
+                output = msg,
+                source = "UBUNTU",
+                isError = false,
+                durationMs = 1L
+            )
+            _uiState.value = _uiState.value.copy(
+                terminalEntries = (_uiState.value.terminalEntries + entry).takeLast(80),
+                statusMessage = msg
+            )
+            refreshShellWorkspace("")
+        }
+    }
+
     fun openWorkspaceFilePreview(relativePath: String) {
         viewModelScope.launch {
-            shell.readFile(relativePath).fold(
+            val isStorage = relativePath.startsWith(storageBrowserPrefix)
+            val result = if (isStorage) {
+                shell.readStorageFile(relativePath.removePrefix(storageBrowserPrefix).trimStart('/'))
+            } else {
+                shell.readFile(relativePath)
+            }
+            val displayTitle = if (isStorage) {
+                "/mnt/storage/" + relativePath.removePrefix(storageBrowserPrefix).trimStart('/')
+            } else relativePath
+            result.fold(
                 onSuccess = { content ->
-                    _uiState.value = _uiState.value.copy(previewFileTitle = relativePath, previewFileContent = content)
+                    _uiState.value = _uiState.value.copy(previewFileTitle = displayTitle, previewFileContent = content)
                 },
                 onFailure = { err ->
                     _uiState.value = _uiState.value.copy(statusMessage = err.message ?: "No se pudo abrir archivo.")
@@ -1142,7 +1205,18 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
 
     fun createWorkspaceFile(relativePath: String, content: String) {
         viewModelScope.launch {
-            shell.writeFile(relativePath, content, append = false).fold(
+            val curDir = _uiState.value.workspaceDir
+            val result = when {
+                relativePath.startsWith("/mnt/storage/") ->
+                    shell.writeStorageFile(relativePath.removePrefix("/mnt/storage/"), content, append = false)
+                curDir.startsWith(storageBrowserPrefix) -> {
+                    val base = curDir.removePrefix(storageBrowserPrefix).trim('/')
+                    val joined = if (base.isEmpty()) relativePath.trimStart('/') else "$base/${relativePath.trimStart('/')}"
+                    shell.writeStorageFile(joined, content, append = false)
+                }
+                else -> shell.writeFile(relativePath, content, append = false)
+            }
+            result.fold(
                 onSuccess = {
                     refreshShellWorkspace(_uiState.value.workspaceDir)
                 },
@@ -1155,7 +1229,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteWorkspaceFile(relativePath: String) {
         viewModelScope.launch {
-            shell.deletePath(relativePath).fold(
+            val result = if (relativePath.startsWith(storageBrowserPrefix)) {
+                shell.deleteStoragePath(relativePath.removePrefix(storageBrowserPrefix).trimStart('/'))
+            } else {
+                shell.deletePath(relativePath)
+            }
+            result.fold(
                 onSuccess = {
                     refreshShellWorkspace(_uiState.value.workspaceDir)
                 },

@@ -60,7 +60,8 @@ object ShellPolicyGuard {
         "sha256", "hash", "base64", "calc", "json", "csv", "zip", "unzip",
         "sysinfo", "neofetch", "screenfetch", "env", "printenv", "export", "unset",
         "alias", "unalias", "cd", "pwd", "which", "type", "sleep", "true", "false",
-        "sh", "bash", "source", "curl", "apt", "ubuntu", "termux", "playbooks",
+        "sh", "bash", "source", "mkscript", "chmod", "mount", "umount",
+        "curl", "apt", "ubuntu", "termux", "playbooks",
         "run", "history", "clear", "echo", "date", "whoami", "id", "uname", "motd"
     )
 
