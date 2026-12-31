@@ -1,10 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -100,6 +102,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.assist.CapitainVoiceInteractionService
+import com.example.godseye.GodsEyeStage16x9
 import com.example.system.CapitainTileService
 import com.example.tools.PendingConfirmation
 import com.example.ui.AppDestination
@@ -133,13 +137,12 @@ import kotlinx.coroutines.launch
 class MainActivity : FragmentActivity() {
     private val viewModel: CapitainViewModel by viewModels()
     private val pendingVoiceLaunch = mutableStateOf(false)
+    private val pendingAssistPrompt = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (intent?.getBooleanExtra(CapitainTileService.EXTRA_START_VOICE, false) == true) {
-            pendingVoiceLaunch.value = true
-        }
+        captureIncomingIntent(intent)
         setContent {
             val rootUiState by viewModel.uiState.collectAsStateWithLifecycle()
             CapitainTheme(
@@ -151,6 +154,8 @@ class MainActivity : FragmentActivity() {
                     viewModel = viewModel,
                     pendingVoiceLaunch = pendingVoiceLaunch.value,
                     onConsumeVoiceLaunch = { pendingVoiceLaunch.value = false },
+                    pendingAssistPrompt = pendingAssistPrompt.value,
+                    onConsumeAssistPrompt = { pendingAssistPrompt.value = null },
                     onRequestBiometric = { title, subtitle, onSuccess, onCancel ->
                         launchBiometricPrompt(title, subtitle, onSuccess, onCancel)
                     },
@@ -169,7 +174,17 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(CapitainTileService.EXTRA_START_VOICE, false)) {
+        captureIncomingIntent(intent)
+    }
+
+    private fun captureIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val prompt = incoming.getStringExtra(CapitainVoiceInteractionService.EXTRA_ASSIST_PROMPT)
+        if (!prompt.isNullOrBlank()) {
+            pendingAssistPrompt.value = prompt
+            return
+        }
+        if (incoming.getBooleanExtra(CapitainTileService.EXTRA_START_VOICE, false)) {
             pendingVoiceLaunch.value = true
         }
     }
@@ -215,6 +230,8 @@ private fun CapitainRoot(
     viewModel: CapitainViewModel,
     pendingVoiceLaunch: Boolean,
     onConsumeVoiceLaunch: () -> Unit,
+    pendingAssistPrompt: String?,
+    onConsumeAssistPrompt: () -> Unit,
     onRequestBiometric: (String, String, () -> Unit, () -> Unit) -> Unit,
     onSetSecureFlag: (Boolean) -> Unit
 ) {
@@ -348,10 +365,39 @@ private fun CapitainRoot(
         onDispose { viewModel.onExternalVoiceTrigger = null }
     }
 
+    val roleAssistantLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshDiagnostics()
+    }
+
+    fun requestDefaultAssistantRole() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = context.getSystemService(RoleManager::class.java)
+            if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+                runCatching {
+                    roleAssistantLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+                }.onFailure {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+                }
+                return
+            }
+        }
+        runCatching { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+    }
+
     LaunchedEffect(pendingVoiceLaunch, uiState.onboarded) {
         if (pendingVoiceLaunch && uiState.onboarded) {
             onConsumeVoiceLaunch()
             requestVoiceToggle()
+        }
+    }
+
+    LaunchedEffect(pendingAssistPrompt, uiState.onboarded) {
+        val prompt = pendingAssistPrompt
+        if (!prompt.isNullOrBlank() && uiState.onboarded) {
+            onConsumeAssistPrompt()
+            viewModel.handleAssistIntentPrompt(prompt)
         }
     }
 
@@ -508,7 +554,14 @@ private fun CapitainRoot(
                                 activeEmotionTag = activeEmotionTag,
                                 isMediaSilenced = isMediaSilenced,
                                 activeVoiceBackend = activeVoiceBackend,
-                                onCycleVoiceFont = { viewModel.cycleVoiceFontPreset() }
+                                onCycleVoiceFont = { viewModel.cycleVoiceFontPreset() },
+                                onGodsEyeToggleLayer = { viewModel.toggleGodsEyeLayer(it) },
+                                onGodsEyeSelectShader = { viewModel.setGodsEyeShader(it) },
+                                onGodsEyeSelectEntity = { viewModel.selectGodsEyeEntity(it) },
+                                onGodsEyeToggleExpanded = { viewModel.toggleGodsEyeExpanded() },
+                                onGodsEyeToggle3D = { viewModel.toggleGodsEye3D() },
+                                onGodsEyeRefresh = { viewModel.refreshGodsEyeCurrent() },
+                                onGodsEyeAnalyzeInUbuntu = { viewModel.analyzeGodsEyeEntityInUbuntu(it) }
                             )
                             AppDestination.TERMINAL -> {
                                 val shellHistory = remember(uiState.terminalEntries.size, uiState.shellEnv) {
@@ -665,7 +718,13 @@ private fun CapitainRoot(
                                 activeVoiceBackend = activeVoiceBackend,
                                 kokoroStatus = kokoroStatus,
                                 onSaveKokoroApiKey = { viewModel.saveKokoroApiKey(it) },
-                                onTestKokoro = { viewModel.testKokoroVoice() }
+                                onTestKokoro = { viewModel.testKokoroVoice() },
+                                openRouterPool = uiState.openRouterPool,
+                                jarvTelemetry = uiState.jarvTelemetry,
+                                onRefreshFreeModels = { viewModel.refreshOpenRouterFreeModels() },
+                                onSetDefaultAssistant = { requestDefaultAssistantRole() },
+                                onOpenGodsEye = { viewModel.openGodsEye(asReport = false) },
+                                onRunMorningBrief = { viewModel.runMorningBrief("UI") }
                             )
                         }
                     }
@@ -795,6 +854,30 @@ private fun CapitainRoot(
                     viewModel.navigate(AppDestination.TERMINAL)
                 }
             )
+        }
+
+        val standaloneGodsEye = uiState.godsEyeOverlay
+        if (standaloneGodsEye != null && uiState.activeReport == null) {
+            BackHandler { viewModel.closeGodsEyeOverlay() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(ObsidianVoid.copy(alpha = 0.88f))
+                    .padding(horizontal = 12.dp, vertical = 20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                GodsEyeStage16x9(
+                    state = standaloneGodsEye,
+                    onToggleLayer = { viewModel.toggleGodsEyeLayer(it) },
+                    onSelectShader = { viewModel.setGodsEyeShader(it) },
+                    onSelectEntity = { viewModel.selectGodsEyeEntity(it) },
+                    onToggleExpanded = { viewModel.toggleGodsEyeExpanded() },
+                    onToggle3DGlobe = { viewModel.toggleGodsEye3D() },
+                    onRefresh = { viewModel.refreshGodsEyeCurrent() },
+                    onAnalyzeInUbuntu = { viewModel.analyzeGodsEyeEntityInUbuntu(it) },
+                    onClose = { viewModel.closeGodsEyeOverlay() }
+                )
+            }
         }
 
         if (uiState.showTokenModal) {

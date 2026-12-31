@@ -1,5 +1,7 @@
 package com.example.ui.state
 
+import com.example.godseye.GodsEyeState
+
 enum class PresenceMode {
     IDLE,
     LISTENING,
@@ -53,7 +55,8 @@ data class ReportSession(
     val activeIndex: Int = 0,
     val isSensitive: Boolean = false,
     val isPlaying: Boolean = false,
-    val plainTextMode: Boolean = false
+    val plainTextMode: Boolean = false,
+    val godsEyeState: GodsEyeState? = null
 ) {
     val activePanel: ReportPanel? get() = panels.getOrNull(activeIndex)
 }

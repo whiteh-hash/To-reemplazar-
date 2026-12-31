@@ -1,5 +1,7 @@
 package com.example.brain
 
+import com.example.godseye.GeoCatalog
+import com.example.godseye.GodsEyeLayer
 import com.example.system.SmartUtilities
 import com.example.ui.windows.InAppAppCatalog
 import org.json.JSONObject
@@ -30,6 +32,14 @@ sealed interface DeterministicMatch {
     data class AgentUbuntuRunCommand(
         val command: String
     ) : DeterministicMatch
+    data class GodsEyeReportRequest(
+        val query: String,
+        val regionCode: String,
+        val layers: Set<GodsEyeLayer> = emptySet(),
+        val asReport: Boolean = true
+    ) : DeterministicMatch
+    data object MorningBriefRequest : DeterministicMatch
+    data class DeepResearchRequest(val query: String) : DeterministicMatch
 }
 
 object DeterministicRouter {
@@ -105,6 +115,33 @@ object DeterministicRouter {
 
         if (text.contains("deshacer") || text.contains("deshaz eso") || text == "deshaz") {
             return DeterministicMatch.UndoRequest
+        }
+        if (text.contains("briefing matutino") || text.contains("morning brief") || text.contains("resumen del día") || text.contains("resumen del dia") || text.contains("resumen matutino")) {
+            return DeterministicMatch.MorningBriefRequest
+        }
+        if (text.startsWith("investiga a fondo") || text.startsWith("investigación profunda") || text.startsWith("investigacion profunda") || text.startsWith("deep research")) {
+            val cleanQ = original.replace(Regex("""^(?:investiga\s+a\s+fondo|investigaci[oó]n\s+profunda|deep\s+research)[:\s]*""", RegexOption.IGNORE_CASE), "").trim()
+            if (cleanQ.isNotBlank()) return DeterministicMatch.DeepResearchRequest(cleanQ)
+        }
+        if (GeoCatalog.isExplicitGodsEyeRequest(original)) {
+            val region = GeoCatalog.findRegionInText(original) ?: GeoCatalog.GLOBAL
+            return DeterministicMatch.GodsEyeReportRequest(
+                query = original,
+                regionCode = region.code,
+                layers = GeoCatalog.inferLayersFromText(original),
+                asReport = false
+            )
+        }
+        val isReportIntent = text.contains("informe") || text.contains("reporte") || text.contains("briefing") || text.contains("dame un resumen") || text.contains("panorama")
+        val isLiveGeoFeedIntent = text.contains("sismo") || text.contains("terremoto") || text.contains("vuelos") || text.contains("satélite") || text.contains("satelite") || text.contains("lanzamiento")
+        if ((isReportIntent && GeoCatalog.isGeographicQuery(original)) || (isLiveGeoFeedIntent && (GeoCatalog.findRegionInText(original) != null || text.contains("en vivo") || text.contains("ahora") || text.contains("mapa")))) {
+            val region = GeoCatalog.findRegionInText(original) ?: GeoCatalog.GLOBAL
+            return DeterministicMatch.GodsEyeReportRequest(
+                query = original,
+                regionCode = region.code,
+                layers = GeoCatalog.inferLayersFromText(original),
+                asReport = true
+            )
         }
         if (text.contains("divide pantalla") || text.contains("mosaico")) {
             return DeterministicMatch.WindowCommand("tile")

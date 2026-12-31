@@ -5,6 +5,7 @@ import com.example.brain.OpenRouterClient
 import com.example.data.ActionUndoManager
 import com.example.data.CapitainDatabase
 import com.example.data.CapitainRepository
+import com.example.godseye.GodsEyeDataEngine
 import com.example.scraper.WebScraperEngine
 import com.example.security.SecureTokenStore
 import com.example.shizuku.ShizukuGateway
@@ -37,6 +38,8 @@ class CapitainApp : Application() {
         private set
     lateinit var openRouterClient: OpenRouterClient
         private set
+    lateinit var godsEyeEngine: GodsEyeDataEngine
+        private set
     lateinit var sensorsEngine: DeviceSensorsEngine
         private set
     lateinit var weatherEngine: WeatherEngine
@@ -62,6 +65,7 @@ class CapitainApp : Application() {
         shellEngine = WorkspaceShellEngine(this, shizukuGateway)
         scraperEngine = WebScraperEngine(this, repository)
         openRouterClient = OpenRouterClient()
+        godsEyeEngine = GodsEyeDataEngine()
         sensorsEngine = DeviceSensorsEngine(this)
         weatherEngine = WeatherEngine(this)
         mediaEngine = MediaControlEngine(this)

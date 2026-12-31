@@ -83,6 +83,10 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
+import com.example.godseye.GodsEyeEntity
+import com.example.godseye.GodsEyeLayer
+import com.example.godseye.GodsEyeShaderMode
+import com.example.godseye.GodsEyeStage16x9
 import com.example.ui.state.ReportDisplayMode
 import com.example.ui.state.ReportPanel
 import com.example.ui.state.ReportPanelKind
@@ -113,7 +117,14 @@ fun ReportTheaterScreen(
     amplitude: Float = 0f,
     accentColor: Color = CyanPresence,
     voiceFontPreset: VoiceFontPreset = VoiceFontPreset.MIXED_ARTISTIC,
-    activeEmotionTag: String = "CALM"
+    activeEmotionTag: String = "CALM",
+    onGodsEyeToggleLayer: (GodsEyeLayer) -> Unit = {},
+    onGodsEyeSelectShader: (GodsEyeShaderMode) -> Unit = {},
+    onGodsEyeSelectEntity: (GodsEyeEntity?) -> Unit = {},
+    onGodsEyeToggleExpanded: () -> Unit = {},
+    onGodsEyeToggle3D: () -> Unit = {},
+    onGodsEyeRefresh: () -> Unit = {},
+    onGodsEyeAnalyzeInUbuntu: ((GodsEyeEntity) -> Unit)? = null
 ) {
     BackHandler(enabled = session != null) {
         onClose()
@@ -171,10 +182,41 @@ fun ReportTheaterScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
+                val godsEye = session.godsEyeState
+                if (godsEye != null && godsEye.active && godsEye.isExpanded) {
+                    GodsEyeStage16x9(
+                        state = godsEye,
+                        onToggleLayer = onGodsEyeToggleLayer,
+                        onSelectShader = onGodsEyeSelectShader,
+                        onSelectEntity = onGodsEyeSelectEntity,
+                        onToggleExpanded = onGodsEyeToggleExpanded,
+                        onToggle3DGlobe = onGodsEyeToggle3D,
+                        onRefresh = onGodsEyeRefresh,
+                        onAnalyzeInUbuntu = onGodsEyeAnalyzeInUbuntu,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                } else {
+                    if (godsEye != null && godsEye.active) {
+                        GodsEyeStage16x9(
+                            state = godsEye,
+                            onToggleLayer = onGodsEyeToggleLayer,
+                            onSelectShader = onGodsEyeSelectShader,
+                            onSelectEntity = onGodsEyeSelectEntity,
+                            onToggleExpanded = onGodsEyeToggleExpanded,
+                            onToggle3DGlobe = onGodsEyeToggle3D,
+                            onRefresh = onGodsEyeRefresh,
+                            onAnalyzeInUbuntu = onGodsEyeAnalyzeInUbuntu,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
                         .pointerInput(session.activeIndex, session.panels.size) {
                             detectHorizontalDragGestures(
                                 onDragEnd = {
@@ -222,6 +264,7 @@ fun ReportTheaterScreen(
                             modifier = Modifier.fillMaxSize()
                         )
                     }
+                }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))

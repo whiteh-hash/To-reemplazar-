@@ -15,11 +15,23 @@ import com.example.CapitainApp
 import com.example.brain.CapitainMood
 import com.example.brain.DeterministicMatch
 import com.example.brain.DeterministicRouter
+import com.example.brain.EventSeverity
+import com.example.brain.EventSubsystem
+import com.example.brain.InteractionMode
 import com.example.brain.KeyUsageInfo
+import com.example.brain.OpenJarvisEventBus
+import com.example.brain.OpenJarvisTelemetrySnapshot
 import com.example.brain.OpenRouterOutcome
+import com.example.brain.OpenRouterPoolSnapshot
 import com.example.brain.PersonaContract
 import com.example.brain.PersonalityEngine
 import com.example.brain.ResearchTelemetry
+import com.example.godseye.GeoCatalog
+import com.example.godseye.GeoRegion
+import com.example.godseye.GodsEyeEntity
+import com.example.godseye.GodsEyeLayer
+import com.example.godseye.GodsEyeShaderMode
+import com.example.godseye.GodsEyeState
 import com.example.data.AuditEntryEntity
 import com.example.data.BookmarkEntity
 import com.example.data.ConsentRecordEntity
@@ -145,7 +157,10 @@ data class CapitainUiState(
     val playbooks: List<PlaybookSummary> = emptyList(),
     val previewFileTitle: String? = null,
     val previewFileContent: String? = null,
-    val focusTimer: FocusTimerState = FocusTimerState()
+    val focusTimer: FocusTimerState = FocusTimerState(),
+    val godsEyeOverlay: GodsEyeState? = null,
+    val openRouterPool: OpenRouterPoolSnapshot = OpenRouterPoolSnapshot(),
+    val jarvTelemetry: OpenJarvisTelemetrySnapshot = OpenJarvisTelemetrySnapshot()
 )
 
 class CapitainViewModel(application: Application) : AndroidViewModel(application) {
@@ -157,6 +172,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     private val shell = app.shellEngine
     private val scraper = app.scraperEngine
     private val openRouter = app.openRouterClient
+    private val godsEyeEngine = app.godsEyeEngine
     private val sensorsEngine = app.sensorsEngine
     private val weatherEngine = app.weatherEngine
     private val mediaEngine = app.mediaEngine
@@ -264,6 +280,19 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     _uiState.value = _uiState.value.copy(presenceMode = PresenceMode.IDLE)
                 }
             }
+        }
+        viewModelScope.launch {
+            OpenJarvisEventBus.telemetry.collect { snap ->
+                _uiState.value = _uiState.value.copy(
+                    jarvTelemetry = snap,
+                    openRouterPool = openRouter.getPoolSnapshot()
+                )
+            }
+        }
+        viewModelScope.launch {
+            val savedToken = tokenStore.getToken().orEmpty()
+            val pool = openRouter.refreshFreeCatalogIfNeeded(savedToken, force = false)
+            _uiState.value = _uiState.value.copy(openRouterPool = pool)
         }
     }
 
@@ -611,6 +640,30 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     handleAgentUbuntuCommand(localMatch.command, actor)
                     return@launch
                 }
+                is DeterministicMatch.GodsEyeReportRequest -> {
+                    voice.clearMediaSilence()
+                    val region = GeoCatalog.REGIONS.firstOrNull { it.code == localMatch.regionCode } ?: GeoCatalog.GLOBAL
+                    val layers = localMatch.layers.ifEmpty {
+                        setOf(GodsEyeLayer.QUAKES, GodsEyeLayer.FLIGHTS, GodsEyeLayer.HAZARDS, GodsEyeLayer.SATELLITES)
+                    }
+                    if (localMatch.asReport) {
+                        runGodsEyeGeoReport(localMatch.query, region, layers, actor)
+                    } else {
+                        openGodsEye(region, layers, asReport = false)
+                        speakReply("God's Eye 16:9 activo sobre ${region.name}, jefe.", actor)
+                    }
+                    return@launch
+                }
+                is DeterministicMatch.MorningBriefRequest -> {
+                    voice.clearMediaSilence()
+                    runMorningBrief(actor)
+                    return@launch
+                }
+                is DeterministicMatch.DeepResearchRequest -> {
+                    voice.clearMediaSilence()
+                    runDeepResearch(localMatch.query, actor)
+                    return@launch
+                }
                 is DeterministicMatch.InAppWindowRequest -> {
                     silenceAllVoiceForLaunchOrPlayback()
                     applyDynamicMood(input = input, isSuccess = true)
@@ -674,7 +727,13 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             val snap = shizuku.refreshState()
             val consentedIds = repository.getAcceptedConsentIds()
             val toolsSchema = toolBus.buildOpenRouterToolsSchema(consentedIds)
-            val messages = buildConversationMessages(input, snap, consentedIds)
+            val interactionMode = when {
+                actor == "HOME_ASSIST" -> InteractionMode.HOME_ASSIST
+                input.contains("investiga", ignoreCase = true) -> InteractionMode.DEEP_RESEARCH
+                needsAura -> InteractionMode.REPORT_NO_MAP
+                else -> InteractionMode.CHAT
+            }
+            val messages = buildConversationMessages(input, snap, consentedIds, interactionMode)
             val collectedSources = mutableListOf<Pair<String, String>>()
             val reportPanels = mutableListOf<ReportPanel>()
             var activeModel = tokenStore.getActiveModel()
@@ -695,11 +754,17 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                     is OpenRouterOutcome.Failure -> {
                         cancelProgressNarration()
                         applyDynamicMood(input = input, isError = true)
-                        finishAura(AuraPhase.ERROR, "Error OpenRouter")
+                        finishAura(AuraPhase.ERROR, if (outcome.isTokenInvalid) "Token inválido" else "Pool en pausa")
+                        val status = if (outcome.isTokenInvalid) {
+                            outcome.message
+                        } else {
+                            "${outcome.message}"
+                        }
                         _uiState.value = _uiState.value.copy(
                             presenceMode = PresenceMode.ERROR,
                             streamingDraft = "",
-                            statusMessage = "${outcome.message} (HTTP ${outcome.code})"
+                            statusMessage = status,
+                            openRouterPool = openRouter.getPoolSnapshot()
                         )
                         return@launch
                     }
@@ -1964,10 +2029,11 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         subtitle: String,
         summary: String,
         modelUsed: String,
-        extraPanels: List<ReportPanel>
+        extraPanels: List<ReportPanel>,
+        godsEyeState: GodsEyeState? = null
     ) {
         val leadImage = extraPanels.firstOrNull { it.imageUrl.startsWith("https://") }?.imageUrl.orEmpty()
-        val cover = ReportPanel("cover_${System.currentTimeMillis()}", ReportPanelKind.COVER, "Informe Cine", title, summary, imageUrl = leadImage)
+        val cover = ReportPanel("cover_${System.currentTimeMillis()}", ReportPanelKind.COVER, if (godsEyeState != null) "Informe 16:9" else "Informe Cine", title, summary, imageUrl = leadImage)
         val panels = listOf(cover) + extraPanels
         val sensitiveHint = listOf("banco", "cuenta", "saldo", "tarjeta", "contraseña").any { title.lowercase().contains(it) || summary.lowercase().contains(it) }
         val session = ReportSession(
@@ -1979,7 +2045,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             mode = ReportModeSelector.selectMode(panels),
             panels = panels,
             isSensitive = sensitiveHint,
-            isPlaying = true
+            isPlaying = true,
+            godsEyeState = godsEyeState
         )
         _uiState.value = _uiState.value.copy(
             activeReport = session,
@@ -1988,6 +2055,272 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             aura = _uiState.value.aura.copy(dimmed = _uiState.value.aura.phase != AuraPhase.OFF)
         )
         speakActivePanel(session)
+    }
+
+    fun handleAssistIntentPrompt(prompt: String) {
+        if (prompt.isBlank()) return
+        OpenJarvisEventBus.emit(
+            subsystem = EventSubsystem.HOME_ASSIST,
+            title = "Orden recibida desde Home",
+            detail = prompt.take(64),
+            severity = EventSeverity.NOMINAL
+        )
+        submitPrompt(prompt, actor = "HOME_ASSIST")
+    }
+
+    fun refreshOpenRouterFreeModels() {
+        viewModelScope.launch {
+            val token = tokenStore.getToken().orEmpty()
+            val pool = openRouter.refreshFreeCatalogIfNeeded(token, force = true)
+            _uiState.value = _uiState.value.copy(
+                openRouterPool = pool,
+                statusMessage = "${pool.availableNow}/${pool.totalFreeModels} modelos gratuitos listos (${pool.inCooldown} en cooldown)"
+            )
+        }
+    }
+
+    fun openGodsEye(
+        region: GeoRegion = GeoCatalog.GLOBAL,
+        layers: Set<GodsEyeLayer> = setOf(GodsEyeLayer.QUAKES, GodsEyeLayer.FLIGHTS, GodsEyeLayer.HAZARDS, GodsEyeLayer.SATELLITES),
+        asReport: Boolean = false
+    ) {
+        val initial = GodsEyeState(
+            active = true,
+            region = region,
+            activeLayers = layers,
+            isLoading = true,
+            use3DGlobe = false,
+            statusBanner = "Sincronizando feeds reales…"
+        )
+        if (!asReport) {
+            _uiState.value = _uiState.value.copy(
+                godsEyeOverlay = initial,
+                destination = AppDestination.COMMAND
+            )
+        }
+        viewModelScope.launch {
+            val bundle = godsEyeEngine.fetchLayers(region, layers, forceRefresh = false)
+            val updated = initial.copy(
+                entities = bundle.entities,
+                layerStatuses = bundle.statuses,
+                isLoading = false,
+                lastUpdatedMs = System.currentTimeMillis(),
+                statusBanner = "${bundle.entities.size} señales activas"
+            )
+            val currentReport = _uiState.value.activeReport
+            if (asReport && currentReport != null) {
+                _uiState.value = _uiState.value.copy(activeReport = currentReport.copy(godsEyeState = updated))
+            } else {
+                _uiState.value = _uiState.value.copy(godsEyeOverlay = updated)
+            }
+        }
+    }
+
+    private suspend fun runGodsEyeGeoReport(
+        query: String,
+        region: GeoRegion,
+        layers: Set<GodsEyeLayer>,
+        actor: String
+    ) {
+        _uiState.value = _uiState.value.copy(
+            presenceMode = PresenceMode.WORKING,
+            aura = AuraState(AuraPhase.SEARCHING, 0.18f, "Activando God's Eye 16:9 · ${region.name}")
+        )
+        val seedState = GodsEyeState(
+            active = true,
+            region = region,
+            activeLayers = layers,
+            isLoading = true,
+            use3DGlobe = false
+        )
+        openGeneratedReport(
+            title = region.name,
+            subtitle = "God's Eye 16:9 · feeds públicos en tiempo real",
+            summary = "Encuadrando ${region.name} en formato 16:9 y cargando señales reales (${layers.joinToString(", ") { it.label }}).",
+            modelUsed = "godseye-live",
+            extraPanels = listOf(
+                ReportPanel(
+                    id = "geo_loading",
+                    kind = ReportPanelKind.METRIC,
+                    eyebrow = "Cobertura",
+                    headline = region.name,
+                    body = "Consultando USGS, adsb.lol/OpenSky, CelesTrak y NASA EONET.",
+                    metricValue = "16:9"
+                )
+            ),
+            godsEyeState = seedState
+        )
+        val bundle = godsEyeEngine.fetchLayers(region, layers, forceRefresh = false)
+        val liveState = seedState.copy(
+            entities = bundle.entities,
+            layerStatuses = bundle.statuses,
+            isLoading = false,
+            lastUpdatedMs = System.currentTimeMillis()
+        )
+        val searchRes = runCatching { scraper.search(query, maxResults = 4) }.getOrNull()
+        val extraPanels = mutableListOf<ReportPanel>()
+        bundle.statuses.values.forEach { st ->
+            extraPanels += ReportPanel(
+                id = "geo_layer_${st.layer.name}",
+                kind = ReportPanelKind.METRIC,
+                eyebrow = st.layer.sourceLabel,
+                headline = st.layer.label,
+                body = if (st.ok) st.note else "Sin datos ahora: ${st.note}",
+                metricValue = if (st.ok) "${st.count}" else "—"
+            )
+        }
+        searchRes?.results?.take(3)?.forEachIndexed { idx, src ->
+            extraPanels += ReportPanel(
+                id = "geo_web_$idx",
+                kind = ReportPanelKind.SOURCE,
+                eyebrow = src.engine,
+                headline = src.title,
+                body = src.snippet.ifBlank { "Fuente web verificada." },
+                referenceUrl = src.url,
+                imageUrl = src.imageUrl
+            )
+        }
+        val summary = "${region.name}: ${bundle.entities.size} señales en vivo detectadas en ${bundle.statuses.values.count { it.ok }}/${bundle.statuses.size} fuentes públicas."
+        repository.addEpisode(query, summary, "godseye-live", searchRes?.results?.take(3)?.map { it.title to it.url }.orEmpty())
+        val current = _uiState.value.activeReport
+        if (current != null) {
+            _uiState.value = _uiState.value.copy(
+                presenceMode = PresenceMode.IDLE,
+                activeReport = current.copy(
+                    panels = listOf(current.panels.first().copy(body = summary)) + extraPanels,
+                    godsEyeState = liveState
+                )
+            )
+        }
+        finishAura(AuraPhase.DONE, "God's Eye listo")
+    }
+
+    fun toggleGodsEyeLayer(layer: GodsEyeLayer) {
+        updateCurrentGodsEye { state ->
+            val nextLayers = if (layer in state.activeLayers && state.activeLayers.size > 1) {
+                state.activeLayers - layer
+            } else {
+                state.activeLayers + layer
+            }
+            val needsFetch = layer in nextLayers && state.layerStatuses[layer] == null
+            if (needsFetch) {
+                refreshGodsEyeLayers(state.region, nextLayers)
+            }
+            state.copy(activeLayers = nextLayers, isLoading = needsFetch || state.isLoading)
+        }
+    }
+
+    fun setGodsEyeShader(mode: GodsEyeShaderMode) {
+        updateCurrentGodsEye { it.copy(shaderMode = mode) }
+    }
+
+    fun selectGodsEyeEntity(entity: GodsEyeEntity?) {
+        updateCurrentGodsEye { it.copy(selectedEntity = entity) }
+    }
+
+    fun toggleGodsEyeExpanded() {
+        updateCurrentGodsEye { it.copy(isExpanded = !it.isExpanded) }
+    }
+
+    fun toggleGodsEye3D() {
+        updateCurrentGodsEye { it.copy(use3DGlobe = !it.use3DGlobe) }
+    }
+
+    fun refreshGodsEyeCurrent() {
+        val state = currentGodsEyeState() ?: return
+        updateCurrentGodsEye { it.copy(isLoading = true) }
+        refreshGodsEyeLayers(state.region, state.activeLayers, forceRefresh = true)
+    }
+
+    fun closeGodsEyeOverlay() {
+        _uiState.value = _uiState.value.copy(godsEyeOverlay = null)
+    }
+
+    fun analyzeGodsEyeEntityInUbuntu(entity: GodsEyeEntity) {
+        val safeLabel = entity.label.replace("'", "")
+        val cmd = "mkdir -p reportes && echo '${entity.layer.label}: $safeLabel | ${"%.3f".format(entity.lat)}, ${"%.3f".format(entity.lon)} | ${entity.magnitudeOrSpeed} | Fuente: ${entity.sourceName}' > reportes/godseye_ultimo.txt && cat reportes/godseye_ultimo.txt"
+        _uiState.value = _uiState.value.copy(godsEyeOverlay = null)
+        viewModelScope.launch {
+            handleAgentUbuntuCommand(cmd, "GODSEYE")
+        }
+    }
+
+    private fun currentGodsEyeState(): GodsEyeState? =
+        _uiState.value.activeReport?.godsEyeState ?: _uiState.value.godsEyeOverlay
+
+    private fun updateCurrentGodsEye(transform: (GodsEyeState) -> GodsEyeState) {
+        val report = _uiState.value.activeReport
+        if (report?.godsEyeState != null) {
+            _uiState.value = _uiState.value.copy(
+                activeReport = report.copy(godsEyeState = transform(report.godsEyeState))
+            )
+            return
+        }
+        val overlay = _uiState.value.godsEyeOverlay
+        if (overlay != null) {
+            _uiState.value = _uiState.value.copy(godsEyeOverlay = transform(overlay))
+        }
+    }
+
+    private fun refreshGodsEyeLayers(
+        region: GeoRegion,
+        layers: Set<GodsEyeLayer>,
+        forceRefresh: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val bundle = godsEyeEngine.fetchLayers(region, layers, forceRefresh)
+            updateCurrentGodsEye { st ->
+                st.copy(
+                    entities = bundle.entities,
+                    layerStatuses = bundle.statuses,
+                    isLoading = false,
+                    lastUpdatedMs = System.currentTimeMillis()
+                )
+            }
+        }
+    }
+
+    fun runMorningBrief(actor: String = "UI") {
+        viewModelScope.launch {
+            OpenJarvisEventBus.emit(
+                subsystem = EventSubsystem.BRIEFING,
+                title = "Morning Brief iniciado",
+                severity = EventSeverity.INFO
+            )
+            val pendingTasks = tasks.value.count { !it.done }
+            val recentNotifs = notifications.value.size
+            val pool = openRouter.getPoolSnapshot()
+            val weatherTxt = _uiState.value.weather?.let { "${it.place}: ${it.tempC.toInt()}°C, ${it.condition}" }
+                ?: "Toca 'Actualizar clima' en Agenda para cargar el clima local."
+            val panels = listOf(
+                ReportPanel("mb_weather", ReportPanelKind.METRIC, "Clima", "Panorama actual", weatherTxt, metricValue = _uiState.value.weather?.let { "${it.tempC.toInt()}°" } ?: "—"),
+                ReportPanel("mb_tasks", ReportPanelKind.METRIC, "Pendientes", "Agenda y tareas", if (pendingTasks == 0) "No tienes tareas pendientes." else "Tienes $pendingTasks tarea(s) por completar.", metricValue = "$pendingTasks"),
+                ReportPanel("mb_notifs", ReportPanelKind.METRIC, "Notificaciones", "Actividad reciente", "$recentNotifs evento(s) registrado(s) en el historial.", metricValue = "$recentNotifs"),
+                ReportPanel("mb_brain", ReportPanelKind.SUMMARY, "OpenRouter", "Pool gratuito activo", "${pool.availableNow} de ${pool.totalFreeModels} modelos gratis listos (${pool.inCooldown} en cooldown). ${_uiState.value.jarvTelemetry.estimatedEnergyNote}.")
+            )
+            openGeneratedReport(
+                title = "Morning Brief",
+                subtitle = "Resumen ejecutivo local (sin mapa)",
+                summary = "Aquí tienes tu panorama rápido del día, jefe.",
+                modelUsed = "openjarvis-brief",
+                extraPanels = panels,
+                godsEyeState = null
+            )
+        }
+    }
+
+    private suspend fun runDeepResearch(query: String, actor: String) {
+        OpenJarvisEventBus.emit(
+            subsystem = EventSubsystem.RESEARCH,
+            title = "Deep Research iniciado",
+            detail = query.take(64),
+            severity = EventSeverity.INFO
+        )
+        runDirectScrapeBriefing(query)
+        val region = GeoCatalog.findRegionInText(query)
+        if (region != null) {
+            openGodsEye(region, GeoCatalog.inferLayersFromText(query), asReport = true)
+        }
     }
 
     private fun speakActivePanel(report: ReportSession) {
@@ -2349,7 +2682,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         _uiState.value = _uiState.value.copy(voiceServiceRunning = false)
     }
 
-    private suspend fun buildConversationMessages(newInput: String, snap: ShizukuSnapshot, consentedIds: Set<String>): JSONArray {
+    private suspend fun buildConversationMessages(
+        newInput: String,
+        snap: ShizukuSnapshot,
+        consentedIds: Set<String>,
+        interactionMode: InteractionMode = InteractionMode.CHAT
+    ): JSONArray {
         val messages = JSONArray()
         val facts = repository.getAllFacts()
         val activeToolNames = toolBus.getActiveToolNames(consentedIds, snap.isConnected)
@@ -2360,7 +2698,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             facts = facts,
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
             androidSdk = Build.VERSION.SDK_INT,
-            mood = _uiState.value.mood
+            mood = _uiState.value.mood,
+            interactionMode = interactionMode
         )
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         repository.getRecentEpisodes(6).forEach { ep ->

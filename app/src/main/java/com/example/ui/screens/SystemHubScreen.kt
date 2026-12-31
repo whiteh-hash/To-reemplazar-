@@ -47,7 +47,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.brain.KeyUsageInfo
+import com.example.brain.OpenJarvisTelemetrySnapshot
 import com.example.brain.OpenRouterClient
+import com.example.brain.OpenRouterPoolSnapshot
 import com.example.security.CapitainAccentTheme
 import com.example.system.DiagnosticCheckItem
 import com.example.system.UpdateCheckResult
@@ -60,9 +62,13 @@ import com.example.ui.theme.ObsidianSurface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.outlined.Assistant
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.sp
@@ -122,7 +128,13 @@ fun SystemHubScreen(
     activeVoiceBackend: String = "KOKORO-82M",
     kokoroStatus: String = "",
     onSaveKokoroApiKey: (String) -> Unit = {},
-    onTestKokoro: () -> Unit = {}
+    onTestKokoro: () -> Unit = {},
+    openRouterPool: OpenRouterPoolSnapshot = OpenRouterPoolSnapshot(),
+    jarvTelemetry: OpenJarvisTelemetrySnapshot = OpenJarvisTelemetrySnapshot(),
+    onRefreshFreeModels: () -> Unit = {},
+    onSetDefaultAssistant: () -> Unit = {},
+    onOpenGodsEye: () -> Unit = {},
+    onRunMorningBrief: () -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     var cityDraft by remember(settings.defaultCity) { mutableStateOf(settings.defaultCity) }
@@ -483,6 +495,108 @@ fun SystemHubScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Button(onClick = { onUpdateSettings(settings.copy(defaultCity = cityDraft)) }) { Text("Guardar") }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ObsidianElevated,
+                        border = BorderStroke(1.dp, CyanPresence.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "POOL GRATUITO OPENROUTER",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanPresence,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${openRouterPool.availableNow}/${openRouterPool.totalFreeModels} listos · ${openRouterPool.inCooldown} cooldown",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = if (openRouterPool.availableNow > 0) EmeraldNominal else AmberAttention
+                                )
+                            }
+                            Text(
+                                text = "Activo: ${openRouterPool.activeModel.substringAfterLast('/')} · ${jarvTelemetry.estimatedEnergyNote} · ${jarvTelemetry.avgLatencyMs} ms",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TitaniumSecondary
+                            )
+                            OutlinedButton(
+                                onClick = onRefreshFreeModels,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("refresh_openrouter_pool_button")
+                            ) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanPresence)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Actualizar modelos gratis (:free)")
+                            }
+                            if (jarvTelemetry.recentEvents.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    jarvTelemetry.recentEvents.take(4).forEach { ev ->
+                                        Text(
+                                            text = "${ev.timeLabel} [${ev.subsystem.tag}] ${ev.title}",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.5.sp,
+                                            color = TitaniumSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                SettingsSection("ASISTENTE HOME Y GOD'S EYE 16:9") {
+                    Text(
+                        text = "Establece C.A.P.I.T.A.I.N. como asistente predeterminado para invocarlo manteniendo pulsado el botón Home desde cualquier app.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TitaniumSecondary
+                    )
+                    Button(
+                        onClick = onSetDefaultAssistant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("set_default_assistant_button")
+                    ) {
+                        Icon(Icons.Outlined.Assistant, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Establecer como asistente predeterminado")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onOpenGodsEye,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_godseye_button")
+                        ) {
+                            Icon(Icons.Outlined.Public, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanPresence)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("God's Eye 16:9", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onRunMorningBrief,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_morning_brief_button")
+                        ) {
+                            Text("Morning Brief", maxLines = 1)
+                        }
                     }
                 }
             }

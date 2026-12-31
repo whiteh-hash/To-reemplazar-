@@ -99,6 +99,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.godseye.GodsEyeEntity
+import com.example.godseye.GodsEyeLayer
+import com.example.godseye.GodsEyeShaderMode
 import com.example.shizuku.ShizukuSnapshot
 import com.example.ui.CapitainUiState
 import com.example.ui.presence.AmbientSpaceBackdrop
@@ -147,7 +150,14 @@ fun CommandScreen(
     activeEmotionTag: String = "CALM",
     isMediaSilenced: Boolean = false,
     activeVoiceBackend: String = "KOKORO-82M",
-    onCycleVoiceFont: () -> Unit = {}
+    onCycleVoiceFont: () -> Unit = {},
+    onGodsEyeToggleLayer: (GodsEyeLayer) -> Unit = {},
+    onGodsEyeSelectShader: (GodsEyeShaderMode) -> Unit = {},
+    onGodsEyeSelectEntity: (GodsEyeEntity?) -> Unit = {},
+    onGodsEyeToggleExpanded: () -> Unit = {},
+    onGodsEyeToggle3D: () -> Unit = {},
+    onGodsEyeRefresh: () -> Unit = {},
+    onGodsEyeAnalyzeInUbuntu: ((GodsEyeEntity) -> Unit)? = null
 ) {
     var consoleOpen by remember { mutableStateOf(false) }
     var inputText by remember { mutableStateOf("") }
@@ -284,7 +294,14 @@ fun CommandScreen(
                         onChangeMode = onChangeReportMode,
                         onOpenUrlInWindow = onOpenUrlInWindow,
                         onSave = onSaveReport,
-                        onClose = onCloseReport
+                        onClose = onCloseReport,
+                        onGodsEyeToggleLayer = onGodsEyeToggleLayer,
+                        onGodsEyeSelectShader = onGodsEyeSelectShader,
+                        onGodsEyeSelectEntity = onGodsEyeSelectEntity,
+                        onGodsEyeToggleExpanded = onGodsEyeToggleExpanded,
+                        onGodsEyeToggle3D = onGodsEyeToggle3D,
+                        onGodsEyeRefresh = onGodsEyeRefresh,
+                        onGodsEyeAnalyzeInUbuntu = onGodsEyeAnalyzeInUbuntu
                     )
                 }
 
