@@ -15,8 +15,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.sin
 
 private data class AmbientParticle(
@@ -64,39 +66,76 @@ fun AmbientSpaceBackdrop(
         drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    Color(0xFF03060C),
-                    Color(0xFF040A13),
-                    Color(0xFF06111F),
-                    Color(0xFF03060B)
+                    Color(0xFF030509),
+                    Color(0xFF050810),
+                    Color(0xFF08101C),
+                    Color(0xFF04060A)
                 )
             )
         )
 
+        val orbCenter = Offset(size.width * 0.5f, size.height * 0.42f)
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    accentColor.copy(alpha = 0.13f),
+                    accentColor.copy(alpha = 0.14f),
                     accentColor.copy(alpha = 0.04f),
                     Color.Transparent
                 ),
-                center = Offset(size.width * 0.5f, size.height * 0.42f),
-                radius = size.minDimension * 0.85f
+                center = orbCenter,
+                radius = size.minDimension * 0.88f
             ),
-            radius = size.minDimension * 0.85f,
-            center = Offset(size.width * 0.5f, size.height * 0.42f)
+            radius = size.minDimension * 0.88f,
+            center = orbCenter
         )
+
+        // Ultra-subtle warm champagne-gold horizon studio glow
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFE2C799).copy(alpha = 0.075f),
+                    Color(0xFFE2C799).copy(alpha = 0.02f),
+                    Color.Transparent
+                ),
+                center = Offset(size.width * 0.5f, size.height * 0.88f),
+                radius = size.width * 0.72f
+            ),
+            radius = size.width * 0.72f,
+            center = Offset(size.width * 0.5f, size.height * 0.88f)
+        )
+
+        // Architectural polar reticle behind the presence orb
+        val reticleStroke = 0.8.dp.toPx()
+        val ringColor = Color(0xFFF2ECE1).copy(alpha = 0.042f)
+        val innerR = size.minDimension * 0.36f
+        val outerR = size.minDimension * 0.47f
+        drawCircle(color = ringColor, radius = innerR, center = orbCenter, style = Stroke(width = reticleStroke))
+        drawCircle(color = accentColor.copy(alpha = 0.055f), radius = outerR, center = orbCenter, style = Stroke(width = reticleStroke))
+        for (deg in listOf(0f, 90f, 180f, 270f)) {
+            val rad = deg * (PI / 180.0)
+            val start = Offset(
+                orbCenter.x + (outerR - 6.dp.toPx()) * cos(rad).toFloat(),
+                orbCenter.y + (outerR - 6.dp.toPx()) * sin(rad).toFloat()
+            )
+            val end = Offset(
+                orbCenter.x + (outerR + 8.dp.toPx()) * cos(rad).toFloat(),
+                orbCenter.y + (outerR + 8.dp.toPx()) * sin(rad).toFloat()
+            )
+            drawLine(color = Color(0xFFE2C799).copy(alpha = 0.10f), start = start, end = end, strokeWidth = 1.dp.toPx())
+        }
 
         val t = if (reducedMotion) 0f else drift
         for (p in particles) {
-            val yDrift = (p.yFrac + sin(t * p.speedFactor + p.phaseOffset) * 0.025f).coerceIn(0f, 1f)
-            val xDrift = (p.xFrac + sin(t * 0.5f * p.speedFactor + p.phaseOffset * 1.4f) * 0.015f).coerceIn(0f, 1f)
-            val twinkle = 0.6f + 0.4f * sin(t * 2f + p.phaseOffset)
+            val yDrift = (p.yFrac + sin(t * p.speedFactor + p.phaseOffset) * 0.022f).coerceIn(0f, 1f)
+            val xDrift = (p.xFrac + sin(t * 0.5f * p.speedFactor + p.phaseOffset * 1.4f) * 0.014f).coerceIn(0f, 1f)
+            val twinkle = 0.55f + 0.45f * sin(t * 2f + p.phaseOffset)
+            val moteColor = when (p.phaseOffset.toInt() % 4) {
+                0 -> accentColor.copy(alpha = (p.baseAlpha * twinkle).coerceIn(0.03f, 0.42f))
+                1 -> Color(0xFFE2C799).copy(alpha = (p.baseAlpha * twinkle * 0.72f).coerceIn(0.02f, 0.30f))
+                else -> Color(0xFFF2ECE1).copy(alpha = (p.baseAlpha * twinkle * 0.58f).coerceIn(0.02f, 0.28f))
+            }
             drawCircle(
-                color = if (p.phaseOffset.toInt() % 3 == 0) {
-                    accentColor.copy(alpha = (p.baseAlpha * twinkle).coerceIn(0.03f, 0.45f))
-                } else {
-                    Color.White.copy(alpha = (p.baseAlpha * twinkle * 0.72f).coerceIn(0.02f, 0.35f))
-                },
+                color = moteColor,
                 radius = p.radiusDp.dp.toPx(),
                 center = Offset(xDrift * size.width, yDrift * size.height)
             )

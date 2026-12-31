@@ -68,6 +68,7 @@ import com.example.ui.windows.FloatingWindowState
 import com.example.ui.windows.InAppUrlResolver
 import com.example.ui.windows.InAppWindowKind
 import com.example.voice.CapitainVoiceService
+import com.example.voice.KokoroConfig
 import com.example.voice.VoiceOption
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -170,6 +171,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     val activeSpokenSegment: StateFlow<String> = voice.activeSpokenSegment
     val activeEmotionTag: StateFlow<String> = voice.activeEmotionTag
     val isMediaSilenced: StateFlow<Boolean> = voice.isMediaSilenced
+    val activeVoiceBackend: StateFlow<String> = voice.activeVoiceBackend
+    val kokoroStatus: StateFlow<String> = voice.kokoroStatus
     val availableVoices: StateFlow<List<VoiceOption>> = voice.availableVoices
     val shizukuSnapshot: StateFlow<ShizukuSnapshot> = shizuku.snapshot
     val sensors: StateFlow<SensorSnapshot> = sensorsEngine.state
@@ -267,7 +270,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         defaultCity = tokenStore.getDefaultCity(),
         githubRepo = tokenStore.getGithubRepo(),
         preferredModel = tokenStore.getPreferredModelOverride(),
-        voiceFontPreset = VoiceFontPreset.fromId(tokenStore.getVoiceFontPreset())
+        voiceFontPreset = VoiceFontPreset.fromId(tokenStore.getVoiceFontPreset()),
+        kokoroEnabled = tokenStore.isKokoroEnabled(),
+        kokoroVoiceId = tokenStore.getKokoroVoiceId(),
+        kokoroEndpoint = tokenStore.getKokoroEndpoint(),
+        kokoroModel = tokenStore.getKokoroModel(),
+        kokoroKeyMasked = tokenStore.maskedKokoroKeyPreview()
     )
 
     fun updateSettings(updated: SystemSettingsSnapshot) {
@@ -290,15 +298,68 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         tokenStore.setGithubRepo(updated.githubRepo)
         tokenStore.setPreferredModelOverride(updated.preferredModel)
         tokenStore.setVoiceFontPreset(updated.voiceFontPreset.id)
+        tokenStore.setKokoroEnabled(updated.kokoroEnabled)
+        tokenStore.setKokoroVoiceId(updated.kokoroVoiceId)
+        tokenStore.setKokoroEndpoint(updated.kokoroEndpoint)
+        tokenStore.setKokoroModel(updated.kokoroModel)
 
+        val kokoroCfg = KokoroConfig(
+            enabled = updated.kokoroEnabled,
+            endpointBaseUrl = updated.kokoroEndpoint,
+            modelId = updated.kokoroModel,
+            voiceId = updated.kokoroVoiceId,
+            apiKey = tokenStore.getKokoroApiKey()
+        )
         voice.applyPreferences(
             voiceName = updated.selectedVoiceName,
             rate = updated.speechRate,
             pitch = updated.speechPitch,
-            preferOfflineStt = updated.preferOfflineStt
+            preferOfflineStt = updated.preferOfflineStt,
+            kokoro = kokoroCfg
         )
         syncShakeListener(updated.shakeToTalk)
-        _uiState.value = _uiState.value.copy(settings = updated, reducedMotion = updated.reducedMotion)
+        _uiState.value = _uiState.value.copy(
+            settings = updated.copy(kokoroKeyMasked = tokenStore.maskedKokoroKeyPreview()),
+            reducedMotion = updated.reducedMotion
+        )
+    }
+
+    fun saveKokoroApiKey(rawKey: String) {
+        tokenStore.saveKokoroApiKey(rawKey)
+        val current = _uiState.value.settings
+        val masked = tokenStore.maskedKokoroKeyPreview()
+        val updated = current.copy(kokoroKeyMasked = masked)
+        voice.applyPreferences(
+            voiceName = updated.selectedVoiceName,
+            rate = updated.speechRate,
+            pitch = updated.speechPitch,
+            preferOfflineStt = updated.preferOfflineStt,
+            kokoro = KokoroConfig(
+                enabled = updated.kokoroEnabled,
+                endpointBaseUrl = updated.kokoroEndpoint,
+                modelId = updated.kokoroModel,
+                voiceId = updated.kokoroVoiceId,
+                apiKey = tokenStore.getKokoroApiKey()
+            )
+        )
+        _uiState.value = _uiState.value.copy(
+            settings = updated,
+            statusMessage = if (masked.isNotBlank()) "Clave Kokoro guardada en Keystore." else "Clave Kokoro eliminada."
+        )
+    }
+
+    fun testKokoroVoice() {
+        val current = _uiState.value.settings
+        val cfg = KokoroConfig(
+            enabled = true,
+            endpointBaseUrl = current.kokoroEndpoint,
+            modelId = current.kokoroModel,
+            voiceId = current.kokoroVoiceId,
+            apiKey = tokenStore.getKokoroApiKey()
+        )
+        voice.testKokoroVoice(cfg) { msg ->
+            _uiState.value = _uiState.value.copy(statusMessage = msg)
+        }
     }
 
     fun cycleVoiceFontPreset() {
@@ -311,7 +372,9 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     fun silenceAllVoiceForLaunchOrPlayback() {
         cancelProgressNarration()
         voice.silenceForMediaOrAppLaunch()
-        stopVoiceService()
+        if (_uiState.value.voiceServiceRunning) {
+            stopVoiceService()
+        }
         if (_uiState.value.presenceMode == PresenceMode.SPEAKING || _uiState.value.presenceMode == PresenceMode.LISTENING) {
             _uiState.value = _uiState.value.copy(presenceMode = PresenceMode.IDLE)
         }

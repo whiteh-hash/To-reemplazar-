@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,9 +16,16 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -32,10 +40,18 @@ data class VoiceOption(
 
 class VoiceEngine(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val kokoroClient = KokoroTtsClient(context.cacheDir)
+
     private var activeFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
+    private var kokoroPlayer: MediaPlayer? = null
+    private var activeKokoroFile: File? = null
+    private var kokoroJob: Job? = null
+
     private var ttsReady = false
     private var envelopeTicker: Runnable? = null
     private var pendingNextBeat: Runnable? = null
@@ -47,6 +63,7 @@ class VoiceEngine(private val context: Context) {
     @Volatile private var moodRateOffset = 0f
     @Volatile private var moodPitchOffset = 0f
     @Volatile private var preferOfflineStt = false
+    @Volatile private var kokoroConfig = KokoroConfig()
 
     private val sessionSeq = AtomicInteger(0)
     @Volatile private var activeSessionId = 0
@@ -54,7 +71,6 @@ class VoiceEngine(private val context: Context) {
     @Volatile private var activeBeatIndex = 0
     @Volatile private var activeUtteranceId = ""
     @Volatile private var currentBeatIntensity = 1.0f
-
     @Volatile private var mediaSilenceActive = false
 
     private val _amplitude = MutableStateFlow(0f)
@@ -74,6 +90,12 @@ class VoiceEngine(private val context: Context) {
 
     private val _activeEmotionTag = MutableStateFlow("CALM")
     val activeEmotionTag: StateFlow<String> = _activeEmotionTag.asStateFlow()
+
+    private val _activeVoiceBackend = MutableStateFlow("KOKORO-82M")
+    val activeVoiceBackend: StateFlow<String> = _activeVoiceBackend.asStateFlow()
+
+    private val _kokoroStatus = MutableStateFlow("Configura clave o servidor HTTPS para activar Kokoro-82M.")
+    val kokoroStatus: StateFlow<String> = _kokoroStatus.asStateFlow()
 
     private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
@@ -118,12 +140,63 @@ class VoiceEngine(private val context: Context) {
         }
     }
 
-    fun applyPreferences(voiceName: String, rate: Float, pitch: Float, preferOfflineStt: Boolean) {
+    fun applyPreferences(
+        voiceName: String,
+        rate: Float,
+        pitch: Float,
+        preferOfflineStt: Boolean,
+        kokoro: KokoroConfig = kokoroConfig
+    ) {
         preferredVoiceName = voiceName.trim()
         speechRate = rate.coerceIn(0.65f, 1.55f)
         speechPitch = pitch.coerceIn(0.75f, 1.32f)
         this.preferOfflineStt = preferOfflineStt
+        this.kokoroConfig = kokoro
+        _activeVoiceBackend.value = when {
+            kokoro.enabled && kokoro.isRemoteReady -> "KOKORO-82M"
+            kokoro.enabled -> "KOKORO → LOCAL"
+            else -> "LOCAL"
+        }
+        if (kokoro.enabled && kokoro.isRemoteReady) {
+            _kokoroStatus.value = "Kokoro listo · voz ${KokoroVoiceCatalog.find(kokoro.voiceId).label} (${kokoro.voiceId})"
+        } else if (kokoro.enabled) {
+            _kokoroStatus.value = "Respaldo local activo. Añade tu API Key o endpoint Kokoro HTTPS en Ajustes."
+        } else {
+            _kokoroStatus.value = "Motor local Android activo."
+        }
         mainHandler.post { applyPreferredOrBestVoice() }
+    }
+
+    fun testKokoroVoice(config: KokoroConfig, onResult: (String) -> Unit = {}) {
+        clearMediaSilence()
+        val profile = KokoroVoiceCatalog.find(config.voiceId)
+        _kokoroStatus.value = "Sintetizando prueba con Kokoro (${profile.label})..."
+        kokoroJob?.cancel()
+        kokoroClient.cancelActive()
+        kokoroJob = engineScope.launch {
+            val sample = "Hola, jefe. Soy Capitán usando el motor neuronal Kokoro."
+            when (val res = kokoroClient.synthesize(sample, config, speechRate)) {
+                is KokoroSynthesisResult.Success -> {
+                    _activeVoiceBackend.value = "KOKORO-82M"
+                    val msg = "Kokoro ${profile.id} conectado · ${res.latencyMs} ms"
+                    _kokoroStatus.value = msg
+                    onResult(msg)
+                    val sid = sessionSeq.incrementAndGet()
+                    activeSessionId = sid
+                    playKokoroFile(sid, res.audioFile, onCompleted = {
+                        _isSpeaking.value = false
+                        _amplitude.value = 0f
+                        stopSpeakingEnvelope()
+                        abandonAudioFocusIfHeld()
+                    })
+                }
+                is KokoroSynthesisResult.Failure -> {
+                    _activeVoiceBackend.value = if (config.enabled) "KOKORO → LOCAL" else "LOCAL"
+                    _kokoroStatus.value = res.message
+                    onResult(res.message)
+                }
+            }
+        }
     }
 
     fun setMoodOffsets(rateOffset: Float, pitchOffset: Float) {
@@ -197,34 +270,38 @@ class VoiceEngine(private val context: Context) {
         val beats = activeBeats
         val finishedIdx = activeBeatIndex
         val nextIdx = finishedIdx + 1
-        if (nextIdx < beats.size) {
+        if (nextIdx < beats.size && !mediaSilenceActive) {
             val pauseMs = beats.getOrNull(finishedIdx)?.pauseAfterMs ?: 180L
             val task = Runnable {
-                if (activeSessionId == session) {
+                if (activeSessionId == session && !mediaSilenceActive) {
                     speakBeat(session, beats, nextIdx)
                 }
             }
             pendingNextBeat = task
             mainHandler.postDelayed(task, pauseMs)
         } else {
-            stopSpeakingEnvelope()
-            _isSpeaking.value = false
-            _amplitude.value = 0f
-            _activeSpokenSegment.value = ""
-            activeBeats = emptyList()
-            val callback = onSpeakFinished
-            onSpeakFinished = null
-            callback?.let { cb -> mainHandler.post { cb() } }
+            finishSession(session)
         }
+    }
+
+    private fun finishSession(sessionId: Int) {
+        if (sessionId != activeSessionId) return
+        stopSpeakingEnvelope()
+        releaseKokoroPlayer()
+        abandonAudioFocusIfHeld()
+        _isSpeaking.value = false
+        _amplitude.value = 0f
+        _activeSpokenSegment.value = ""
+        activeBeats = emptyList()
+        val callback = onSpeakFinished
+        onSpeakFinished = null
+        callback?.let { cb -> mainHandler.post { cb() } }
     }
 
     private fun speakBeat(sessionId: Int, beats: List<ProsodyBeat>, index: Int) {
         if (mediaSilenceActive || sessionId != activeSessionId || index !in beats.indices) return
-        val tts = textToSpeech ?: return
         val beat = beats[index]
-        val uttId = "cap_${sessionId}_$index"
         activeBeatIndex = index
-        activeUtteranceId = uttId
         currentBeatIntensity = when (beat.emotionTag) {
             "PROUD", "WITTY" -> 1.12f
             "CURIOUS" -> 1.04f
@@ -234,6 +311,58 @@ class VoiceEngine(private val context: Context) {
         }
         _activeEmotionTag.value = beat.emotionTag
         _activeSpokenSegment.value = beat.displayText
+
+        val config = kokoroConfig
+        if (config.enabled && config.isRemoteReady) {
+            val rate = ((speechRate + moodRateOffset) * beat.rateMultiplier).coerceIn(0.68f, 1.50f)
+            kokoroJob?.cancel()
+            kokoroJob = engineScope.launch {
+                val res = kokoroClient.synthesize(beat.spokenText, config, rate)
+                if (mediaSilenceActive || sessionId != activeSessionId) {
+                    if (res is KokoroSynthesisResult.Success) runCatching { res.audioFile.delete() }
+                    return@launch
+                }
+                when (res) {
+                    is KokoroSynthesisResult.Success -> {
+                        _activeVoiceBackend.value = "KOKORO-82M"
+                        _kokoroStatus.value = "Kokoro ${res.voiceId} · ${res.latencyMs} ms"
+                        playKokoroFile(sessionId, res.audioFile) {
+                            val nextIdx = index + 1
+                            if (nextIdx < beats.size && !mediaSilenceActive && activeSessionId == sessionId) {
+                                val task = Runnable {
+                                    if (activeSessionId == sessionId && !mediaSilenceActive) {
+                                        speakBeat(sessionId, beats, nextIdx)
+                                    }
+                                }
+                                pendingNextBeat = task
+                                mainHandler.postDelayed(task, beat.pauseAfterMs)
+                            } else {
+                                finishSession(sessionId)
+                            }
+                        }
+                    }
+                    is KokoroSynthesisResult.Failure -> {
+                        _activeVoiceBackend.value = "KOKORO → LOCAL"
+                        _kokoroStatus.value = "${res.message} (usando respaldo local)"
+                        speakBeatLocalTts(sessionId, beat, index)
+                    }
+                }
+            }
+            return
+        }
+
+        speakBeatLocalTts(sessionId, beat, index)
+    }
+
+    private fun speakBeatLocalTts(sessionId: Int, beat: ProsodyBeat, index: Int) {
+        if (mediaSilenceActive || sessionId != activeSessionId) return
+        val tts = textToSpeech
+        if (tts == null || !ttsReady) {
+            finishSession(sessionId)
+            return
+        }
+        val uttId = "cap_${sessionId}_$index"
+        activeUtteranceId = uttId
         val rate = ((speechRate + moodRateOffset) * beat.rateMultiplier).coerceIn(0.68f, 1.55f)
         val pitch = ((speechPitch + moodPitchOffset) * beat.pitchMultiplier).coerceIn(0.75f, 1.32f)
         runCatching { tts.setSpeechRate(rate) }
@@ -246,6 +375,74 @@ class VoiceEngine(private val context: Context) {
         if (queued == TextToSpeech.ERROR) {
             handleBeatFinished(uttId)
         }
+    }
+
+    private fun playKokoroFile(
+        sessionId: Int,
+        file: File,
+        onCompleted: () -> Unit
+    ) {
+        if (mediaSilenceActive || sessionId != activeSessionId) {
+            runCatching { file.delete() }
+            return
+        }
+        releaseKokoroPlayer()
+        activeKokoroFile = file
+        requestAssistantAudioFocus()
+        runCatching {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                setOnPreparedListener { player ->
+                    if (mediaSilenceActive || sessionId != activeSessionId) {
+                        releaseKokoroPlayer()
+                        return@setOnPreparedListener
+                    }
+                    _isSpeaking.value = true
+                    startSpeakingEnvelope()
+                    runCatching { player.start() }
+                }
+                setOnCompletionListener {
+                    if (sessionId == activeSessionId) {
+                        releaseKokoroPlayer()
+                        onCompleted()
+                    }
+                }
+                setOnErrorListener { _, _, _ ->
+                    if (sessionId == activeSessionId) {
+                        releaseKokoroPlayer()
+                        onCompleted()
+                    }
+                    true
+                }
+                prepareAsync()
+            }
+            kokoroPlayer = mp
+        }.onFailure {
+            releaseKokoroPlayer()
+            onCompleted()
+        }
+        kokoroClient.cleanupOldCache()
+    }
+
+    private fun releaseKokoroPlayer() {
+        runCatching {
+            kokoroPlayer?.let { mp ->
+                if (runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    mp.stop()
+                }
+                mp.reset()
+                mp.release()
+            }
+        }
+        kokoroPlayer = null
+        activeKokoroFile?.let { runCatching { it.delete() } }
+        activeKokoroFile = null
     }
 
     fun startListening(
@@ -344,12 +541,16 @@ class VoiceEngine(private val context: Context) {
             return
         }
         val beats = SpeechProsodyEngine.buildBeats(text)
-        if (beats.isEmpty() || !ttsReady) {
+        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady
+        if (beats.isEmpty() || (!ttsReady && !canUseKokoro)) {
             _activeSpokenSegment.value = ""
             onFinished()
             return
         }
         cancelPendingBeat()
+        kokoroJob?.cancel()
+        kokoroClient.cancelActive()
+        releaseKokoroPlayer()
         val sessionId = sessionSeq.incrementAndGet()
         activeSessionId = sessionId
         activeBeats = beats
@@ -362,10 +563,10 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun speakQuickStatus(phrase: String) {
-        // Status narration must never flush, replace, or compete with active speech, listening, or media/app playback.
         if (mediaSilenceActive || _isListening.value || _isSpeaking.value) return
         val beats = SpeechProsodyEngine.buildBeats(phrase)
-        if (beats.isEmpty() || !ttsReady) return
+        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady
+        if (beats.isEmpty() || (!ttsReady && !canUseKokoro)) return
         cancelPendingBeat()
         val sessionId = sessionSeq.incrementAndGet()
         activeSessionId = sessionId
@@ -379,11 +580,18 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun silenceForMediaOrAppLaunch() {
-        // Hard-cancel TTS, STT, pending beats, callbacks (continuous loop) and release Android audio focus
-        // so YouTube / Spotify / any launched in-app window plays audio uninterrupted.
+        // Idempotent! Never spam abandonAudioFocus() or textToSpeech.stop() while a WebView video is already playing.
+        val hadActiveAudio = _isSpeaking.value || _isListening.value || kokoroPlayer != null ||
+            activeBeats.isNotEmpty() || hasAudioFocus || kokoroJob?.isActive == true
+        if (mediaSilenceActive && !hadActiveAudio) {
+            return
+        }
         mediaSilenceActive = true
         _isMediaSilenced.value = true
         cancelPendingBeat()
+        kokoroJob?.cancel()
+        kokoroJob = null
+        kokoroClient.cancelActive()
         activeSessionId = sessionSeq.incrementAndGet()
         activeUtteranceId = ""
         activeBeats = emptyList()
@@ -391,11 +599,12 @@ class VoiceEngine(private val context: Context) {
         onTranscript = null
         onSpeechError = null
         mainHandler.post {
+            releaseKokoroPlayer()
             runCatching { textToSpeech?.stop() }
             runCatching { speechRecognizer?.cancel() }
             runCatching { speechRecognizer?.stopListening() }
             destroyRecognizer()
-            abandonAudioFocus()
+            abandonAudioFocusIfHeld()
             stopSpeakingEnvelope()
             _isSpeaking.value = false
             _isListening.value = false
@@ -411,13 +620,17 @@ class VoiceEngine(private val context: Context) {
 
     fun stopSpeaking() {
         cancelPendingBeat()
+        kokoroJob?.cancel()
+        kokoroJob = null
+        kokoroClient.cancelActive()
         activeSessionId = sessionSeq.incrementAndGet()
         activeUtteranceId = ""
         activeBeats = emptyList()
         onSpeakFinished = null
         mainHandler.post {
+            releaseKokoroPlayer()
             runCatching { textToSpeech?.stop() }
-            abandonAudioFocus()
+            abandonAudioFocusIfHeld()
             stopSpeakingEnvelope()
             _isSpeaking.value = false
             _amplitude.value = 0f
@@ -426,36 +639,63 @@ class VoiceEngine(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun abandonAudioFocus() {
+    private fun requestAssistantAudioFocus() {
         val am = audioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                activeFocusRequest?.let { req ->
-                    am.abandonAudioFocusRequest(req)
-                }
-                val releaseReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ASSISTANT)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            stopSpeaking()
+                        }
+                    }
                     .build()
-                am.abandonAudioFocusRequest(releaseReq)
+                val res = am.requestAudioFocus(req)
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    activeFocusRequest = req
+                    hasAudioFocus = true
+                }
+            } else {
+                val res = am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                hasAudioFocus = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonAudioFocusIfHeld() {
+        if (!hasAudioFocus && activeFocusRequest == null) return
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activeFocusRequest?.let { req ->
+                    am.abandonAudioFocusRequest(req)
+                }
                 activeFocusRequest = null
             } else {
                 am.abandonAudioFocus(null)
             }
         }
+        hasAudioFocus = false
     }
 
     fun release() {
         cancelPendingBeat()
+        kokoroJob?.cancel()
+        kokoroClient.cancelActive()
+        engineScope.cancel()
         activeSessionId = sessionSeq.incrementAndGet()
         activeBeats = emptyList()
         onSpeakFinished = null
         mainHandler.post {
-            abandonAudioFocus()
+            releaseKokoroPlayer()
+            abandonAudioFocusIfHeld()
             stopSpeakingEnvelope()
             destroyRecognizer()
             runCatching { textToSpeech?.shutdown() }

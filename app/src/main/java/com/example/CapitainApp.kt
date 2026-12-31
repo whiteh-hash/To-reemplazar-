@@ -87,7 +87,14 @@ class CapitainApp : Application() {
             voiceName = tokenStore.getSelectedVoiceName(),
             rate = tokenStore.getSpeechRate(),
             pitch = tokenStore.getSpeechPitch(),
-            preferOfflineStt = tokenStore.isPreferOfflineStt()
+            preferOfflineStt = tokenStore.isPreferOfflineStt(),
+            kokoro = com.example.voice.KokoroConfig(
+                enabled = tokenStore.isKokoroEnabled(),
+                endpointBaseUrl = tokenStore.getKokoroEndpoint(),
+                modelId = tokenStore.getKokoroModel(),
+                voiceId = tokenStore.getKokoroVoiceId(),
+                apiKey = tokenStore.getKokoroApiKey()
+            )
         )
         appScope.launch {
             repository.seedDefaultRoutinesIfEmpty()

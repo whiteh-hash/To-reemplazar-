@@ -146,6 +146,7 @@ fun CommandScreen(
     modifier: Modifier = Modifier,
     activeEmotionTag: String = "CALM",
     isMediaSilenced: Boolean = false,
+    activeVoiceBackend: String = "KOKORO-82M",
     onCycleVoiceFont: () -> Unit = {}
 ) {
     var consoleOpen by remember { mutableStateOf(false) }
@@ -216,6 +217,7 @@ fun CommandScreen(
                 mode = uiState.presenceMode,
                 moodColor = moodAccent,
                 hasToken = uiState.hasToken,
+                voiceBackend = activeVoiceBackend,
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     if (shizukuSnapshot.isConnected || uiState.hasToken) {
@@ -353,7 +355,9 @@ fun CommandScreen(
                         showLiveCursor = uiState.presenceMode == PresenceMode.SPEAKING && activeSpokenSegment.isNotBlank()
                     )
                 }
-                Box(
+                val showEditorialRules = uiState.presenceMode == PresenceMode.SPEAKING ||
+                    uiState.presenceMode == PresenceMode.WORKING
+                Column(
                     modifier = Modifier
                         .widthIn(max = 560.dp)
                         .padding(horizontal = 24.dp)
@@ -361,8 +365,21 @@ fun CommandScreen(
                             consoleOpen = true
                         }
                         .testTag("stage_caption_text"),
-                    contentAlignment = Alignment.Center
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    if (showEditorialRules) {
+                        Box(
+                            modifier = Modifier
+                                .width(44.dp)
+                                .height(1.dp)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(Color.Transparent, AmberAttention.copy(alpha = 0.65f), Color.Transparent)
+                                    )
+                                )
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     AnimatedContent(
                         targetState = latestCaption,
                         transitionSpec = {
@@ -398,6 +415,19 @@ fun CommandScreen(
                             textAlign = TextAlign.Center,
                             maxLines = if (consoleOpen) 2 else 3,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (showEditorialRules) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(44.dp)
+                                .height(1.dp)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(Color.Transparent, moodAccent.copy(alpha = 0.55f), Color.Transparent)
+                                    )
+                                )
                         )
                     }
                 }
@@ -448,77 +478,100 @@ fun CommandScreen(
 
                 Spacer(modifier = Modifier.height(if (compactHeight) 14.dp else 26.dp))
 
-                Row(
+                Surface(
+                    shape = RoundedCornerShape(36.dp),
+                    color = ObsidianSurface.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, ObsidianOutline.copy(alpha = 0.9f)),
                     modifier = Modifier
+                        .padding(horizontal = 28.dp)
+                        .widthIn(max = 360.dp)
                         .fillMaxWidth()
-                        .padding(horizontal = 40.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val isListening = uiState.presenceMode == PresenceMode.LISTENING
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Surface(
-                            onClick = onToggleVoice,
-                            shape = CircleShape,
-                            color = if (isListening) CyanDeepContainer else Color(0xFF0E1520).copy(alpha = 0.9f),
-                            border = BorderStroke(
-                                width = if (isListening) 2.dp else 1.4.dp,
-                                color = if (isListening) CyanPresence else Color(0xFF3E4C5E)
-                            ),
-                            modifier = Modifier
-                                .size(72.dp)
-                                .testTag("voice_toggle_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isListening) Icons.Outlined.Mic else Icons.Outlined.MicOff,
-                                    contentDescription = if (isListening) {
-                                        stringResource(R.string.stage_action_mute)
-                                    } else {
-                                        stringResource(R.string.stage_action_listen)
-                                    },
-                                    tint = if (isListening) CyanPresence else TitaniumPrimary,
-                                    modifier = Modifier.size(30.dp)
-                                )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val isListening = uiState.presenceMode == PresenceMode.LISTENING
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Surface(
+                                onClick = onToggleVoice,
+                                shape = CircleShape,
+                                color = if (isListening) CyanDeepContainer else ObsidianElevated,
+                                border = BorderStroke(
+                                    width = if (isListening) 1.8.dp else 1.2.dp,
+                                    color = if (isListening) CyanPresence else AmberAttention.copy(alpha = 0.42f)
+                                ),
+                                modifier = Modifier
+                                    .size(60.dp)
+                                    .testTag("voice_toggle_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isListening) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                        contentDescription = if (isListening) {
+                                            stringResource(R.string.stage_action_mute)
+                                        } else {
+                                            stringResource(R.string.stage_action_listen)
+                                        },
+                                        tint = if (isListening) CyanPresence else TitaniumPrimary,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
                             }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = (if (isListening) {
+                                    stringResource(R.string.stage_action_mute)
+                                } else {
+                                    stringResource(R.string.stage_action_listen)
+                                }).uppercase(),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    letterSpacing = 1.6.sp,
+                                    fontSize = 9.5.sp
+                                ),
+                                color = if (isListening) CyanPresence else TitaniumSecondary
+                            )
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = if (isListening) {
-                                stringResource(R.string.stage_action_mute)
-                            } else {
-                                stringResource(R.string.stage_action_listen)
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (isListening) CyanPresence else TitaniumSecondary
-                        )
-                    }
 
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Surface(
-                            onClick = onKillSwitch,
-                            shape = CircleShape,
-                            color = Color(0xFF170B0E).copy(alpha = 0.95f),
-                            border = BorderStroke(2.2.dp, CrimsonRisk),
+                        Box(
                             modifier = Modifier
-                                .size(72.dp)
-                                .testTag("stage_kill_switch_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Filled.CallEnd,
-                                    contentDescription = stringResource(R.string.stage_action_end),
-                                    tint = CrimsonRisk,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = stringResource(R.string.stage_action_end),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = TitaniumSecondary
+                                .width(1.dp)
+                                .height(42.dp)
+                                .background(ObsidianOutline.copy(alpha = 0.85f))
                         )
+
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Surface(
+                                onClick = onKillSwitch,
+                                shape = CircleShape,
+                                color = Color(0xFF1A0D10).copy(alpha = 0.95f),
+                                border = BorderStroke(1.8.dp, CrimsonRisk.copy(alpha = 0.85f)),
+                                modifier = Modifier
+                                    .size(60.dp)
+                                    .testTag("stage_kill_switch_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CallEnd,
+                                        contentDescription = stringResource(R.string.stage_action_end),
+                                        tint = CrimsonRisk,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = stringResource(R.string.stage_action_end).uppercase(),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    letterSpacing = 1.6.sp,
+                                    fontSize = 9.5.sp
+                                ),
+                                color = TitaniumSecondary
+                            )
+                        }
                     }
                 }
 
@@ -754,6 +807,7 @@ private fun LiveStatusPill(
     mode: PresenceMode,
     moodColor: Color,
     hasToken: Boolean,
+    voiceBackend: String = "KOKORO-82M",
     onClick: () -> Unit
 ) {
     val label = when (mode) {
@@ -774,35 +828,49 @@ private fun LiveStatusPill(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(50),
-        color = Color(0xFF07131F).copy(alpha = 0.78f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.72f)),
+        color = ObsidianSurface.copy(alpha = 0.80f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.52f)),
         modifier = Modifier.testTag("live_status_pill")
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Canvas(modifier = Modifier.size(12.dp)) {
+            Canvas(modifier = Modifier.size(10.dp)) {
                 val c = Offset(size.width / 2f, size.height / 2f)
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color.White, accent, accent.copy(alpha = 0.08f)),
+                        colors = listOf(Color.White, accent, accent.copy(alpha = 0.12f)),
                         center = c,
-                        radius = size.minDimension * 0.58f
+                        radius = size.minDimension * 0.62f
                     ),
-                    radius = size.minDimension * 0.58f,
+                    radius = size.minDimension * 0.62f,
                     center = c
                 )
             }
             Text(
                 text = label.uppercase(),
                 style = MaterialTheme.typography.labelLarge.copy(
-                    letterSpacing = 2.sp,
+                    letterSpacing = 1.9.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.5.sp
+                    fontSize = 11.sp
                 ),
                 color = TitaniumPrimary
+            )
+            Text(
+                text = "·",
+                color = TitaniumSecondary.copy(alpha = 0.6f),
+                fontSize = 12.sp
+            )
+            Text(
+                text = voiceBackend,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    letterSpacing = 1.1.sp,
+                    fontSize = 9.5.sp
+                ),
+                color = AmberAttention.copy(alpha = 0.90f),
+                maxLines = 1
             )
         }
     }
@@ -943,20 +1011,33 @@ private fun CurvedConsoleBezel(
             val pillW = w * 0.28f
             val pillY = h * 0.56f
             drawLine(
-                color = CyanPresence.copy(alpha = 0.28f),
+                color = AmberAttention.copy(alpha = 0.25f),
                 start = Offset(w / 2f - pillW / 2f, pillY),
                 end = Offset(w / 2f + pillW / 2f, pillY),
-                strokeWidth = 9.dp.toPx(),
+                strokeWidth = 8.dp.toPx(),
                 cap = StrokeCap.Round
             )
             drawLine(
-                color = CyanPresence,
+                brush = Brush.horizontalGradient(
+                    listOf(AmberAttention.copy(alpha = 0.85f), CyanPresence, AmberAttention.copy(alpha = 0.85f))
+                ),
                 start = Offset(w / 2f - pillW / 2f, pillY),
                 end = Offset(w / 2f + pillW / 2f, pillY),
-                strokeWidth = 3.2.dp.toPx(),
+                strokeWidth = 2.8.dp.toPx(),
                 cap = StrokeCap.Round
             )
         }
+        Text(
+            text = "COMANDO",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 8.5.sp,
+                letterSpacing = 2.8.sp
+            ),
+            color = TitaniumSecondary.copy(alpha = 0.65f),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 5.dp)
+        )
     }
 }
 

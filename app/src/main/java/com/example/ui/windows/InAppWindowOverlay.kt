@@ -8,7 +8,9 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -45,6 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -64,6 +67,7 @@ import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -124,6 +128,23 @@ private val blockedAdHosts = setOf(
     "moatads.com"
 )
 
+private val youtubeVideoIdRegex = Regex("""(?:[?&]v=|/embed/|/shorts/|youtu\.be/)([A-Za-z0-9_-]{11})""")
+
+private fun extractYouTubeVideoId(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    return youtubeVideoIdRegex.find(url)?.groupValues?.getOrNull(1)
+}
+
+private fun windowBrandDotColor(window: FloatingWindowState): Color {
+    val lower = "${window.appKey} ${window.url}".lowercase()
+    return when {
+        window.kind == InAppWindowKind.YOUTUBE || lower.contains("youtube") || lower.contains("youtu.be") -> Color(0xFFFF4E45)
+        lower.contains("spotify") -> Color(0xFF1DB954)
+        lower.contains("twitch") -> Color(0xFF9146FF)
+        else -> CyanPresence
+    }
+}
+
 private val responsiveFitJs = """
     (function() {
         try {
@@ -140,9 +161,7 @@ private val responsiveFitJs = """
                 var st = document.createElement('style');
                 st.id = 'capitain-fit-style';
                 st.innerHTML = [
-                    'html, body { max-width: 100vw !important; width: 100% !important; overflow-x: hidden !important; margin: 0 !important; background: #080C13 !important; box-sizing: border-box !important; }',
-                    '*, *::before, *::after { box-sizing: border-box !important; max-width: 100vw; }',
-                    'video, .html5-video-player, .html5-video-container, #player-container-id, #movie_player, ytm-player-microformat-renderer, iframe { max-width: 100% !important; width: 100% !important; left: 0 !important; right: 0 !important; }',
+                    'html, body { max-width: 100vw !important; overflow-x: hidden !important; margin: 0 !important; background: #04060A !important; }',
                     'video { object-fit: contain !important; background: #000 !important; }',
                     'ytm-pivot-bar-renderer, .open-app-button, ytm-mealbar-promo-renderer, .mobile-topbar-banner { display: none !important; }'
                 ].join(' ');
@@ -160,7 +179,6 @@ private val responsiveFitJs = """
                     return null;
                 };
             }
-            window.dispatchEvent(new Event('resize'));
         } catch (e) {}
     })();
 """.trimIndent()
@@ -168,10 +186,26 @@ private val responsiveFitJs = """
 private val mediaWatchJs = """
     (function() {
         try {
+            if (!window.__capUserInteractHooked) {
+                window.__capUserInteractHooked = true;
+                var markUser = function() {
+                    window.__capUserInteracted = true;
+                    if (window.__capPlayTimer) {
+                        clearInterval(window.__capPlayTimer);
+                        window.__capPlayTimer = null;
+                    }
+                };
+                document.addEventListener('pointerdown', markUser, { capture: true, passive: true });
+                document.addEventListener('touchstart', markUser, { capture: true, passive: true });
+            }
             if (window.__capMediaWatcherInstalled) return;
             window.__capMediaWatcherInstalled = true;
+            var lastNotify = 0;
             var notify = function() {
                 try {
+                    var now = Date.now();
+                    if (now - lastNotify < 3000) return;
+                    lastNotify = now;
                     if (window.CapitainAudioBridge && window.CapitainAudioBridge.onMediaPlaying) {
                         window.CapitainAudioBridge.onMediaPlaying();
                     }
@@ -197,74 +231,131 @@ private fun buildAutoPlayJs(url: String): String? {
         lower.contains("youtube.com/results") -> """
             (function() {
                 try {
+                    if (window.__capAutoPlayedUrl === location.href || window.__capUserInteracted) return;
                     if (window.__capPlayTimer) clearInterval(window.__capPlayTimer);
                     var tries = 0;
                     window.__capPlayTimer = setInterval(function() {
                         try {
+                            if (window.__capUserInteracted) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                                return;
+                            }
                             tries++;
                             var link = document.querySelector('a[href*="/watch?v="]');
-                            if (link) {
+                            if (link && link.href) {
+                                window.__capAutoPlayedUrl = location.href;
                                 clearInterval(window.__capPlayTimer);
-                                link.click();
+                                window.__capPlayTimer = null;
+                                window.location.href = link.href;
                             }
-                            if (tries > 16) clearInterval(window.__capPlayTimer);
+                            if (tries > 16) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                            }
                         } catch (e) { clearInterval(window.__capPlayTimer); }
-                    }, 420);
+                    }, 480);
                 } catch (e) {}
             })();
         """.trimIndent()
         lower.contains("youtube.com/watch") || lower.contains("youtube.com/embed") || lower.contains("youtube.com/shorts") || lower.contains("music.youtube.com") -> """
             (function() {
                 try {
+                    if (window.__capAutoPlayedUrl === location.href || window.__capUserInteracted) return;
                     if (window.__capPlayTimer) clearInterval(window.__capPlayTimer);
                     var tries = 0;
+                    var attempting = false;
+                    var fallbackClicked = false;
                     window.__capPlayTimer = setInterval(function() {
                         try {
+                            if (window.__capUserInteracted || window.__capAutoPlayedUrl === location.href) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                                return;
+                            }
                             tries++;
                             var v = document.querySelector('video');
                             if (v) {
-                                v.muted = false;
-                                v.volume = 1.0;
-                                if (window.CapitainAudioBridge && window.CapitainAudioBridge.onMediaPlaying) {
-                                    window.CapitainAudioBridge.onMediaPlaying();
+                                if (!v.paused && v.currentTime > 0.1) {
+                                    window.__capAutoPlayedUrl = location.href;
+                                    clearInterval(window.__capPlayTimer);
+                                    window.__capPlayTimer = null;
+                                    return;
                                 }
-                                var p = v.play();
-                                if (p && p.catch) { p.catch(function(){}); }
-                                var btn = document.querySelector('.ytp-large-play-button, .ytm-play-button, button[aria-label*="Play"], button[aria-label*="Reproducir"], ytmusic-play-button-renderer button');
-                                if (btn && v.paused) { btn.click(); }
-                                if (!v.paused && tries >= 3) clearInterval(window.__capPlayTimer);
+                                if (v.readyState >= 1 && !attempting) {
+                                    attempting = true;
+                                    v.muted = false;
+                                    var p = v.play();
+                                    if (p && typeof p.then === 'function') {
+                                        p.then(function() {
+                                            window.__capAutoPlayedUrl = location.href;
+                                            clearInterval(window.__capPlayTimer);
+                                            window.__capPlayTimer = null;
+                                        }).catch(function() {
+                                            attempting = false;
+                                            if (!fallbackClicked && !window.__capUserInteracted) {
+                                                fallbackClicked = true;
+                                                var btn = document.querySelector('.ytp-large-play-button, .ytm-play-button');
+                                                if (btn) btn.click();
+                                                window.__capAutoPlayedUrl = location.href;
+                                            }
+                                            clearInterval(window.__capPlayTimer);
+                                            window.__capPlayTimer = null;
+                                        });
+                                    } else {
+                                        attempting = false;
+                                    }
+                                }
                             }
-                            if (tries > 20) clearInterval(window.__capPlayTimer);
+                            if (tries > 22) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                            }
                         } catch (e) { clearInterval(window.__capPlayTimer); }
-                    }, 480);
+                    }, 520);
                 } catch (e) {}
             })();
         """.trimIndent()
         lower.contains("open.spotify.com") || lower.contains("soundcloud.com") || lower.contains("deezer.com") || lower.contains("twitch.tv") -> """
             (function() {
                 try {
+                    if (window.__capAutoPlayedUrl === location.href || window.__capUserInteracted) return;
                     if (window.__capPlayTimer) clearInterval(window.__capPlayTimer);
                     var tries = 0;
                     window.__capPlayTimer = setInterval(function() {
                         try {
+                            if (window.__capUserInteracted) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                                return;
+                            }
                             tries++;
                             var media = document.querySelector('video, audio');
-                            if (media) {
+                            if (media && media.readyState >= 1) {
                                 media.muted = false;
                                 var p = media.play();
-                                if (p && p.catch) { p.catch(function(){}); }
-                            }
-                            var btn = document.querySelector('[data-testid="play-button"], .playButton, button[aria-label*="Play"], button[aria-label*="Reproducir"]');
-                            if (btn && (!media || media.paused)) {
-                                if (window.CapitainAudioBridge && window.CapitainAudioBridge.onMediaPlaying) {
-                                    window.CapitainAudioBridge.onMediaPlaying();
+                                if (p && typeof p.then === 'function') {
+                                    p.then(function() {
+                                        window.__capAutoPlayedUrl = location.href;
+                                        clearInterval(window.__capPlayTimer);
+                                        window.__capPlayTimer = null;
+                                    }).catch(function() {});
                                 }
+                                return;
+                            }
+                            var btn = document.querySelector('[data-testid="play-button"], .playButton');
+                            if (btn && (!media || media.paused)) {
+                                window.__capAutoPlayedUrl = location.href;
                                 btn.click();
                                 clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
                             }
-                            if (tries > 16) clearInterval(window.__capPlayTimer);
+                            if (tries > 16) {
+                                clearInterval(window.__capPlayTimer);
+                                window.__capPlayTimer = null;
+                            }
                         } catch (e) { clearInterval(window.__capPlayTimer); }
-                    }, 520);
+                    }, 560);
                 } catch (e) {}
             })();
         """.trimIndent()
@@ -276,9 +367,13 @@ private class CapitainAudioBridge(
     private val onPlaying: () -> Unit
 ) {
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var lastDispatchedMs = 0L
 
     @JavascriptInterface
     fun onMediaPlaying() {
+        val now = System.currentTimeMillis()
+        if (now - lastDispatchedMs < 3000L) return
+        lastDispatchedMs = now
         mainHandler.post { onPlaying() }
     }
 }
@@ -639,7 +734,7 @@ private fun FloatingDesktopWindow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .background(if (isTop) CyanDeepContainer.copy(alpha = 0.92f) else ObsidianElevated)
+                        .background(if (isTop) ObsidianElevated.copy(alpha = 0.96f) else ObsidianSurface.copy(alpha = 0.94f))
                         .pointerInput(window.id, window.isMaximized, containerWidthDp, containerHeightDp) {
                             if (window.isMaximized) return@pointerInput
                             detectDragGestures(
@@ -657,17 +752,16 @@ private fun FloatingDesktopWindow(
                         .padding(start = 10.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = when (window.kind) {
-                            InAppWindowKind.YOUTUBE -> Icons.Outlined.PlayCircle
-                            InAppWindowKind.APP -> Icons.Outlined.Apps
-                            InAppWindowKind.WEB -> Icons.Outlined.Public
-                        },
-                        contentDescription = null,
-                        tint = CyanPresence,
-                        modifier = Modifier.size(18.dp)
+                    val brandColor = remember(window.id, window.appKey, window.url, window.kind) {
+                        windowBrandDotColor(window)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(brandColor)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = displayTitle,
                         style = MaterialTheme.typography.labelLarge,
@@ -681,6 +775,31 @@ private fun FloatingDesktopWindow(
                                 showAddressBar = !showAddressBar
                             }
                     )
+                    if (window.kind == InAppWindowKind.YOUTUBE) {
+                        IconButton(
+                            onClick = {
+                                onFocus()
+                                val currentUrl = runCatching { webView?.url }.getOrNull() ?: window.url
+                                val vid = extractYouTubeVideoId(currentUrl) ?: extractYouTubeVideoId(window.url)
+                                if (vid != null) {
+                                    val target = if (currentUrl.contains("/embed/", ignoreCase = true)) {
+                                        "https://m.youtube.com/watch?v=$vid"
+                                    } else {
+                                        "https://www.youtube.com/embed/$vid?autoplay=1&playsinline=1&rel=0&modestbranding=1"
+                                    }
+                                    runCatching { webView?.loadUrl(target) }
+                                }
+                            },
+                            modifier = Modifier.testTag("window_youtube_embed_toggle_${window.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SmartDisplay,
+                                contentDescription = "Cambiar modo Embed o Web de YouTube",
+                                tint = brandColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                     IconButton(onClick = { onFocus(); if (webView?.canGoBack() == true) webView.goBack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás", tint = TitaniumSecondary, modifier = Modifier.size(18.dp))
                     }
@@ -827,6 +946,10 @@ private fun FloatingDesktopWindow(
                             },
                             update = { host ->
                                 host.visibility = View.VISIBLE
+                                runCatching {
+                                    webView.onResume()
+                                    webView.resumeTimers()
+                                }
                                 if (webView.parent !== host) {
                                     (webView.parent as? ViewGroup)?.removeView(webView)
                                     host.removeAllViews()
@@ -1019,9 +1142,15 @@ private fun createConfiguredWebView(
 ): WebView? {
     return runCatching {
         WebView(context).apply {
-            setBackgroundColor(android.graphics.Color.rgb(8, 12, 19))
+            setBackgroundColor(android.graphics.Color.rgb(4, 6, 10))
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             overScrollMode = View.OVER_SCROLL_NEVER
             isHorizontalScrollBarEnabled = false
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+            }
             addJavascriptInterface(CapitainAudioBridge(onMediaPlaybackStarted), "CapitainAudioBridge")
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1043,7 +1172,10 @@ private fun createConfiguredWebView(
                 setSupportMultipleWindows(false)
                 javaScriptCanOpenWindowsAutomatically = false
                 textZoom = 94
-                userAgentString = "$userAgentString CapitainInApp/2.1"
+            }
+            runCatching {
+                onResume()
+                resumeTimers()
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1052,6 +1184,16 @@ private fun createConfiguredWebView(
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) onTitle(title)
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    val req = request ?: return
+                    val safeGrants = req.resources.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }.toTypedArray()
+                    if (safeGrants.isNotEmpty()) {
+                        runCatching { req.grant(safeGrants) }
+                    } else {
+                        runCatching { req.deny() }
+                    }
                 }
 
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -1104,7 +1246,6 @@ private fun createConfiguredWebView(
                         safeView.evaluateJavascript(mediaWatchJs, null)
                     }
                     if (shouldAutoPlay()) {
-                        onMediaPlaybackStarted()
                         buildAutoPlayJs(safeUrl)?.let { js ->
                             runCatching { safeView.evaluateJavascript(js, null) }
                         }

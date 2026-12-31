@@ -178,6 +178,67 @@ class SecureTokenStore(context: Context) {
         prefs.edit().putString(KEY_VOICE_FONT_PRESET, presetId.trim()).apply()
     }
 
+    fun isKokoroEnabled(): Boolean = prefs.getBoolean(KEY_KOKORO_ENABLED, true)
+    fun setKokoroEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KOKORO_ENABLED, enabled).apply()
+    }
+
+    fun getKokoroVoiceId(): String = prefs.getString(KEY_KOKORO_VOICE_ID, "ef_dora") ?: "ef_dora"
+    fun setKokoroVoiceId(voiceId: String) {
+        prefs.edit().putString(KEY_KOKORO_VOICE_ID, voiceId.trim().ifBlank { "ef_dora" }).apply()
+    }
+
+    fun getKokoroEndpoint(): String = prefs.getString(KEY_KOKORO_ENDPOINT, "https://api.deepinfra.com/v1/openai")
+        ?: "https://api.deepinfra.com/v1/openai"
+    fun setKokoroEndpoint(url: String) {
+        prefs.edit().putString(KEY_KOKORO_ENDPOINT, url.trim().ifBlank { "https://api.deepinfra.com/v1/openai" }).apply()
+    }
+
+    fun getKokoroModel(): String = prefs.getString(KEY_KOKORO_MODEL, "hexgrad/Kokoro-82M") ?: "hexgrad/Kokoro-82M"
+    fun setKokoroModel(model: String) {
+        prefs.edit().putString(KEY_KOKORO_MODEL, model.trim().ifBlank { "hexgrad/Kokoro-82M" }).apply()
+    }
+
+    fun saveKokoroApiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit()
+                .remove(KEY_KOKORO_KEY_DATA)
+                .remove(KEY_KOKORO_KEY_IV)
+                .apply()
+            return
+        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val encrypted = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+        val iv = cipher.iv
+        prefs.edit()
+            .putString(KEY_KOKORO_KEY_DATA, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .putString(KEY_KOKORO_KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+            .apply()
+    }
+
+    fun getKokoroApiKey(): String {
+        val dataB64 = prefs.getString(KEY_KOKORO_KEY_DATA, null) ?: return ""
+        val ivB64 = prefs.getString(KEY_KOKORO_KEY_IV, null) ?: return ""
+        return runCatching {
+            val encrypted = Base64.decode(dataB64, Base64.NO_WRAP)
+            val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(encrypted), Charsets.UTF_8).trim()
+        }.getOrDefault("")
+    }
+
+    fun hasKokoroApiKey(): Boolean = prefs.contains(KEY_KOKORO_KEY_DATA) && prefs.contains(KEY_KOKORO_KEY_IV)
+
+    fun maskedKokoroKeyPreview(): String {
+        val key = getKokoroApiKey()
+        if (key.isBlank()) return ""
+        if (key.length <= 10) return "••••••"
+        return "${key.take(5)}••••${key.takeLast(4)}"
+    }
+
     fun isAdBlockEnabled(): Boolean = prefs.getBoolean(KEY_AD_BLOCK, true)
     fun setAdBlockEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AD_BLOCK, enabled).apply()
@@ -286,6 +347,12 @@ class SecureTokenStore(context: Context) {
         private const val KEY_HIGH_CONTRAST = "high_contrast"
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_VOICE_FONT_PRESET = "voice_font_preset"
+        private const val KEY_KOKORO_ENABLED = "kokoro_enabled"
+        private const val KEY_KOKORO_VOICE_ID = "kokoro_voice_id"
+        private const val KEY_KOKORO_ENDPOINT = "kokoro_endpoint"
+        private const val KEY_KOKORO_MODEL = "kokoro_model"
+        private const val KEY_KOKORO_KEY_DATA = "kokoro_key_data"
+        private const val KEY_KOKORO_KEY_IV = "kokoro_key_iv"
         private const val KEY_AD_BLOCK = "ad_block"
         private const val KEY_READ_NOTIFS = "read_notifs"
         private const val KEY_DEFAULT_CITY = "default_city"

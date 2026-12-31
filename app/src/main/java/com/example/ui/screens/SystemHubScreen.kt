@@ -57,7 +57,20 @@ import com.example.ui.theme.EmeraldNominal
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurface
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.sp
+import com.example.ui.theme.TitaniumPrimary
+import com.example.ui.theme.TitaniumSecondary
 import com.example.ui.theme.VoiceFontPreset
+import com.example.voice.KokoroConfig
+import com.example.voice.KokoroVoiceCatalog
 import com.example.voice.VoiceOption
 import java.util.Locale
 
@@ -80,7 +93,12 @@ data class SystemSettingsSnapshot(
     val defaultCity: String = "",
     val githubRepo: String = "",
     val preferredModel: String = "",
-    val voiceFontPreset: VoiceFontPreset = VoiceFontPreset.MIXED_ARTISTIC
+    val voiceFontPreset: VoiceFontPreset = VoiceFontPreset.MIXED_ARTISTIC,
+    val kokoroEnabled: Boolean = true,
+    val kokoroVoiceId: String = KokoroConfig.DEFAULT_VOICE_ID,
+    val kokoroEndpoint: String = KokoroConfig.DEFAULT_ENDPOINT,
+    val kokoroModel: String = KokoroConfig.DEFAULT_MODEL,
+    val kokoroKeyMasked: String = ""
 )
 
 @Composable
@@ -100,11 +118,18 @@ fun SystemHubScreen(
     onSelfWhitelistBattery: () -> Unit,
     onExportDiagnostic: () -> Unit,
     onCheckGitHubUpdate: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeVoiceBackend: String = "KOKORO-82M",
+    kokoroStatus: String = "",
+    onSaveKokoroApiKey: (String) -> Unit = {},
+    onTestKokoro: () -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     var cityDraft by remember(settings.defaultCity) { mutableStateOf(settings.defaultCity) }
     var repoDraft by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
+    var kokoroEndpointDraft by remember(settings.kokoroEndpoint) { mutableStateOf(settings.kokoroEndpoint) }
+    var kokoroModelDraft by remember(settings.kokoroModel) { mutableStateOf(settings.kokoroModel) }
+    var kokoroKeyDraft by remember { mutableStateOf("") }
 
     Column(
         modifier = modifier
@@ -121,6 +146,185 @@ fun SystemHubScreen(
         ) {
             item {
                 SettingsSection("VOZ Y CONVERSACIÓN") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianElevated.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.GraphicEq,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "KOKORO-82M NEURAL",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            letterSpacing = 1.4.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = TitaniumPrimary
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = ObsidianSurface,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (activeVoiceBackend == "KOKORO-82M") EmeraldNominal.copy(alpha = 0.65f)
+                                        else AmberAttention.copy(alpha = 0.55f)
+                                    )
+                                ) {
+                                    Text(
+                                        text = activeVoiceBackend,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 9.5.sp,
+                                            letterSpacing = 1.1.sp
+                                        ),
+                                        color = if (activeVoiceBackend == "KOKORO-82M") EmeraldNominal else AmberAttention,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            ToggleRow("Usar motor neuronal Kokoro-82M", settings.kokoroEnabled) {
+                                onUpdateSettings(settings.copy(kokoroEnabled = it))
+                            }
+
+                            Text(
+                                text = "Voz Kokoro (español y multilingüe)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(KokoroVoiceCatalog.voices, key = { it.id }) { profile ->
+                                    FilterChip(
+                                        selected = settings.kokoroVoiceId.equals(profile.id, ignoreCase = true),
+                                        onClick = { onUpdateSettings(settings.copy(kokoroVoiceId = profile.id)) },
+                                        label = { Text("${profile.label} ${profile.localeLabel}", maxLines = 1) },
+                                        modifier = Modifier.testTag("kokoro_voice_${profile.id}")
+                                    )
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = kokoroEndpointDraft,
+                                onValueChange = { kokoroEndpointDraft = it },
+                                label = { Text("Endpoint HTTPS (OpenAI /v1/audio/speech)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().testTag("kokoro_endpoint_input")
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedTextField(
+                                    value = kokoroModelDraft,
+                                    onValueChange = { kokoroModelDraft = it },
+                                    label = { Text("Modelo Kokoro") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("kokoro_model_input")
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                kokoroEndpoint = kokoroEndpointDraft.trim(),
+                                                kokoroModel = kokoroModelDraft.trim()
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Text("Aplicar", maxLines = 1)
+                                }
+                            }
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedTextField(
+                                    value = kokoroKeyDraft,
+                                    onValueChange = { kokoroKeyDraft = it },
+                                    label = {
+                                        Text(
+                                            if (settings.kokoroKeyMasked.isNotBlank()) {
+                                                "API Key (${settings.kokoroKeyMasked})"
+                                            } else {
+                                                "API Key Kokoro (opcional si es local)"
+                                            }
+                                        )
+                                    },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("kokoro_api_key_input")
+                                )
+                                Button(
+                                    onClick = {
+                                        onSaveKokoroApiKey(kokoroKeyDraft)
+                                        kokoroKeyDraft = ""
+                                    },
+                                    modifier = Modifier.height(48.dp).testTag("kokoro_save_key_button")
+                                ) {
+                                    Text("Guardar", maxLines = 1)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                kokoroEndpoint = kokoroEndpointDraft.trim(),
+                                                kokoroModel = kokoroModelDraft.trim()
+                                            )
+                                        )
+                                        onTestKokoro()
+                                    },
+                                    modifier = Modifier.height(48.dp).testTag("kokoro_test_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Probar voz Kokoro", maxLines = 1)
+                                }
+                            }
+
+                            if (kokoroStatus.isNotBlank()) {
+                                Text(
+                                    text = kokoroStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TitaniumSecondary
+                                )
+                            }
+                        }
+                    }
+
                     Text(
                         text = "Velocidad: ${String.format(Locale.US, "%.2fx", settings.speechRate)}",
                         style = MaterialTheme.typography.bodyMedium
@@ -131,7 +335,7 @@ fun SystemHubScreen(
                         valueRange = 0.7f..1.5f
                     )
                     Text(
-                        text = "Tono: ${String.format(Locale.US, "%.2f", settings.speechPitch)}",
+                        text = "Tono (respaldo local): ${String.format(Locale.US, "%.2f", settings.speechPitch)}",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Slider(
@@ -140,7 +344,11 @@ fun SystemHubScreen(
                         valueRange = 0.75f..1.3f
                     )
                     if (voices.isNotEmpty()) {
-                        Text("Voz instalada en dispositivo", style = MaterialTheme.typography.labelSmall, color = CyanPresence)
+                        Text(
+                            text = "Respaldo local Android (cuando Kokoro no está disponible)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(voices, key = { it.name }) { voice ->
                                 FilterChip(
@@ -365,16 +573,34 @@ fun SystemHubScreen(
 @Composable
 private fun SettingsSection(title: String, content: @Composable () -> Unit) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = ObsidianSurface,
-        border = BorderStroke(1.dp, ObsidianOutline),
+        shape = RoundedCornerShape(20.dp),
+        color = ObsidianSurface.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, ObsidianOutline.copy(alpha = 0.9f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(title, style = MaterialTheme.typography.labelLarge, color = CyanPresence)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondary)
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        letterSpacing = 1.6.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             content()
         }
     }

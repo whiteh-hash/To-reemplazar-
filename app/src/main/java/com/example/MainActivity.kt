@@ -224,6 +224,8 @@ private fun CapitainRoot(
     val activeSpokenSegment by viewModel.activeSpokenSegment.collectAsStateWithLifecycle()
     val activeEmotionTag by viewModel.activeEmotionTag.collectAsStateWithLifecycle()
     val isMediaSilenced by viewModel.isMediaSilenced.collectAsStateWithLifecycle()
+    val activeVoiceBackend by viewModel.activeVoiceBackend.collectAsStateWithLifecycle()
+    val kokoroStatus by viewModel.kokoroStatus.collectAsStateWithLifecycle()
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val sensors by viewModel.sensors.collectAsStateWithLifecycle()
     val latestUndo by viewModel.latestUndo.collectAsStateWithLifecycle()
@@ -504,6 +506,7 @@ private fun CapitainRoot(
                                 onCloseReport = { viewModel.closeReport() },
                                 activeEmotionTag = activeEmotionTag,
                                 isMediaSilenced = isMediaSilenced,
+                                activeVoiceBackend = activeVoiceBackend,
                                 onCycleVoiceFont = { viewModel.cycleVoiceFontPreset() }
                             )
                             AppDestination.TERMINAL -> TerminalScreen(
@@ -641,7 +644,11 @@ private fun CapitainRoot(
                                 onOpenNotificationSettings = { viewModel.openNotificationSettings() },
                                 onSelfWhitelistBattery = { viewModel.selfWhitelistBattery() },
                                 onExportDiagnostic = { viewModel.exportDiagnosticBundle() },
-                                onCheckGitHubUpdate = { viewModel.checkGitHubUpdate(it) }
+                                onCheckGitHubUpdate = { viewModel.checkGitHubUpdate(it) },
+                                activeVoiceBackend = activeVoiceBackend,
+                                kokoroStatus = kokoroStatus,
+                                onSaveKokoroApiKey = { viewModel.saveKokoroApiKey(it) },
+                                onTestKokoro = { viewModel.testKokoroVoice() }
                             )
                         }
                     }
