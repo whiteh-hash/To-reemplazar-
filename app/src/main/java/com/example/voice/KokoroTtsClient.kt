@@ -1,5 +1,8 @@
 package com.example.voice
 
+import com.example.brain.EventSeverity
+import com.example.brain.EventSubsystem
+import com.example.brain.OpenJarvisEventBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -30,7 +33,6 @@ data class KokoroConfig(
         get() {
             val clean = endpointBaseUrl.trim()
             if (!clean.startsWith("https://", ignoreCase = true)) return false
-            // Official cloud providers like DeepInfra require a bearer key; self-hosted FastAPI endpoints may not.
             val requiresKey = clean.contains("deepinfra.com", ignoreCase = true) ||
                 clean.contains("openai.com", ignoreCase = true) ||
                 clean.contains("huggingface.co", ignoreCase = true)
@@ -63,7 +65,8 @@ sealed interface KokoroSynthesisResult {
 
     data class Failure(
         val message: String,
-        val httpCode: Int = 0
+        val httpCode: Int = 0,
+        val skippedByCooldown: Boolean = false
     ) : KokoroSynthesisResult
 }
 
@@ -82,6 +85,11 @@ object KokoroVoiceCatalog {
 
     fun find(voiceId: String): KokoroVoiceProfile {
         return voices.firstOrNull { it.id.equals(voiceId, ignoreCase = true) } ?: voices.first()
+    }
+
+    fun isSpanishVoice(voiceId: String): Boolean {
+        val id = voiceId.trim().lowercase()
+        return id.startsWith("ef_") || id.startsWith("em_")
     }
 
     fun resolveLangCode(voiceId: String): String {
@@ -103,10 +111,15 @@ class KokoroTtsClient(private val cacheDir: File) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val activeCall = AtomicReference<Call?>(null)
 
+    @Volatile private var cooldownUntilMs: Long = 0L
+    @Volatile private var lastErrorMessage: String = ""
+    @Volatile private var lastLatencyMs: Long = 0L
+    @Volatile private var lastEndpointKey: String = ""
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(28, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -114,10 +127,31 @@ class KokoroTtsClient(private val cacheDir: File) {
         activeCall.getAndSet(null)?.cancel()
     }
 
+    fun resetCircuit() {
+        cooldownUntilMs = 0L
+        lastErrorMessage = ""
+    }
+
+    fun cooldownRemainingSec(): Long {
+        val rem = cooldownUntilMs - System.currentTimeMillis()
+        return if (rem > 0L) (rem + 999L) / 1000L else 0L
+    }
+
+    fun isCircuitOpen(config: KokoroConfig): Boolean {
+        val key = "${config.endpointBaseUrl.trim()}|${config.apiKey.hashCode()}"
+        if (key != lastEndpointKey) return false
+        return System.currentTimeMillis() < cooldownUntilMs
+    }
+
+    fun lastError(): String = lastErrorMessage
+
+    fun lastLatencyMs(): Long = lastLatencyMs
+
     suspend fun synthesize(
         text: String,
         config: KokoroConfig,
-        speed: Float
+        speed: Float,
+        bypassCooldown: Boolean = false
     ): KokoroSynthesisResult = withContext(Dispatchers.IO) {
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
@@ -131,23 +165,100 @@ class KokoroTtsClient(private val cacheDir: File) {
             return@withContext KokoroSynthesisResult.Failure("Falta API Key de Kokoro para este proveedor.")
         }
 
+        val endpointKey = "$endpoint|${config.apiKey.hashCode()}"
+        if (endpointKey != lastEndpointKey) {
+            lastEndpointKey = endpointKey
+            cooldownUntilMs = 0L
+            lastErrorMessage = ""
+        }
+        if (!bypassCooldown && System.currentTimeMillis() < cooldownUntilMs) {
+            val rem = cooldownRemainingSec()
+            return@withContext KokoroSynthesisResult.Failure(
+                message = "Kokoro en pausa (${rem}s): ${lastErrorMessage.ifBlank { "fallback local" }}",
+                skippedByCooldown = true
+            )
+        }
+
         val url = config.resolveSpeechUrl()
         val resolvedVoice = config.voiceId.trim().ifBlank { KokoroConfig.DEFAULT_VOICE_ID }
         val langCode = KokoroVoiceCatalog.resolveLangCode(resolvedVoice)
-        val payload = JSONObject()
+
+        val firstAttempt = executeRequest(
+            url = url,
+            config = config,
+            text = cleanText,
+            voiceId = resolvedVoice,
+            langCode = langCode,
+            speed = speed,
+            includeLangCode = true
+        )
+
+        // OpenAI-compatible servers (e.g., DeepInfra) can return 400/422 if extra field lang_code is rejected.
+        val finalResult = if (firstAttempt is KokoroSynthesisResult.Failure &&
+            (firstAttempt.httpCode == 400 || firstAttempt.httpCode == 422)
+        ) {
+            executeRequest(
+                url = url,
+                config = config,
+                text = cleanText,
+                voiceId = resolvedVoice,
+                langCode = langCode,
+                speed = speed,
+                includeLangCode = false
+            )
+        } else {
+            firstAttempt
+        }
+
+        when (finalResult) {
+            is KokoroSynthesisResult.Success -> {
+                cooldownUntilMs = 0L
+                lastErrorMessage = ""
+                lastLatencyMs = finalResult.latencyMs
+            }
+            is KokoroSynthesisResult.Failure -> {
+                lastErrorMessage = finalResult.message
+                val cooldownMs = when (finalResult.httpCode) {
+                    401, 403, 404 -> 10 * 60_000L
+                    429 -> 90_000L
+                    else -> 45_000L
+                }
+                cooldownUntilMs = System.currentTimeMillis() + cooldownMs
+                OpenJarvisEventBus.emit(
+                    subsystem = EventSubsystem.VOICE,
+                    title = "Kokoro fallback local (${cooldownMs / 1000L}s)",
+                    detail = finalResult.message.take(120),
+                    severity = EventSeverity.WARNING
+                )
+            }
+        }
+        return@withContext finalResult
+    }
+
+    private fun executeRequest(
+        url: String,
+        config: KokoroConfig,
+        text: String,
+        voiceId: String,
+        langCode: String,
+        speed: Float,
+        includeLangCode: Boolean
+    ): KokoroSynthesisResult {
+        val payloadObj = JSONObject()
             .put("model", config.modelId.trim().ifBlank { KokoroConfig.DEFAULT_MODEL })
-            .put("input", cleanText)
-            .put("voice", resolvedVoice)
-            .put("lang_code", langCode)
+            .put("input", text)
+            .put("voice", voiceId)
             .put("speed", speed.coerceIn(0.65f, 1.55f).toDouble())
             .put("response_format", "mp3")
-            .toString()
+        if (includeLangCode) {
+            payloadObj.put("lang_code", langCode)
+        }
 
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Content-Type", "application/json")
             .header("Accept", "audio/mpeg, audio/wav, application/octet-stream")
-            .post(payload.toRequestBody(jsonMedia))
+            .post(payloadObj.toString().toRequestBody(jsonMedia))
 
         if (config.apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
@@ -157,7 +268,7 @@ class KokoroTtsClient(private val cacheDir: File) {
         val call = client.newCall(reqBuilder.build())
         activeCall.getAndSet(call)?.cancel()
 
-        return@withContext try {
+        return try {
             call.execute().use { response ->
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 if (!response.isSuccessful) {
@@ -181,7 +292,7 @@ class KokoroTtsClient(private val cacheDir: File) {
                     KokoroSynthesisResult.Success(
                         audioFile = outFile,
                         latencyMs = latency,
-                        voiceId = config.voiceId.trim().ifBlank { KokoroConfig.DEFAULT_VOICE_ID }
+                        voiceId = voiceId
                     )
                 }
             }

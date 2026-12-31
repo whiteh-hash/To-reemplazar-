@@ -16,10 +16,15 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.example.brain.EventSeverity
+import com.example.brain.EventSubsystem
+import com.example.brain.OpenJarvisEventBus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +43,30 @@ data class VoiceOption(
     val isOffline: Boolean
 )
 
+data class VoiceDiagnostics(
+    val activeBackend: String,
+    val ttsInitialized: Boolean,
+    val ttsEnginePackage: String,
+    val activeVoiceName: String,
+    val activeLocaleTag: String,
+    val spanishVoicesCount: Int,
+    val spanishVoiceMissing: Boolean,
+    val kokoroEnabled: Boolean,
+    val kokoroRemoteReady: Boolean,
+    val kokoroVoiceId: String,
+    val kokoroIsSpanishVoice: Boolean,
+    val kokoroCooldownSec: Long,
+    val kokoroLastLatencyMs: Long,
+    val mediaSilenced: Boolean,
+    val statusSummary: String
+)
+
+private data class PendingSpeech(
+    val text: String,
+    val onFinished: () -> Unit,
+    val queuedAtMs: Long
+)
+
 class VoiceEngine(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -51,10 +80,21 @@ class VoiceEngine(private val context: Context) {
     private var kokoroPlayer: MediaPlayer? = null
     private var activeKokoroFile: File? = null
     private var kokoroJob: Job? = null
+    private var prefetchJob: Deferred<KokoroSynthesisResult>? = null
+    private var prefetchSessionId: Int = -1
+    private var prefetchBeatIndex: Int = -1
 
-    private var ttsReady = false
+    @Volatile private var ttsReady = false
+    @Volatile private var ttsInitializing = false
+    @Volatile private var spanishLocaleVerified = false
+    @Volatile private var spanishVoicesCount = 0
+    @Volatile private var activeLocalVoiceName = "predeterminada"
+    @Volatile private var activeLocalLocaleTag = "desconocido"
+    @Volatile private var pendingSpeech: PendingSpeech? = null
+
     private var envelopeTicker: Runnable? = null
     private var pendingNextBeat: Runnable? = null
+    private var beatWatchdog: Runnable? = null
     private var envelopePhase = 0f
 
     @Volatile private var preferredVoiceName = ""
@@ -91,10 +131,10 @@ class VoiceEngine(private val context: Context) {
     private val _activeEmotionTag = MutableStateFlow("CALM")
     val activeEmotionTag: StateFlow<String> = _activeEmotionTag.asStateFlow()
 
-    private val _activeVoiceBackend = MutableStateFlow("KOKORO-82M")
+    private val _activeVoiceBackend = MutableStateFlow("LOCAL-ES")
     val activeVoiceBackend: StateFlow<String> = _activeVoiceBackend.asStateFlow()
 
-    private val _kokoroStatus = MutableStateFlow("Configura clave o servidor HTTPS para activar Kokoro-82M.")
+    private val _kokoroStatus = MutableStateFlow("Inicializando motor de voz en español...")
     val kokoroStatus: StateFlow<String> = _kokoroStatus.asStateFlow()
 
     private val _spanishVoiceMissing = MutableStateFlow(false)
@@ -107,35 +147,77 @@ class VoiceEngine(private val context: Context) {
     private var onSpeechError: ((String) -> Unit)? = null
     private var onSpeakFinished: (() -> Unit)? = null
 
+    private val speechAudioAttributes: AudioAttributes by lazy {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+
     init {
-        mainHandler.post {
-            runCatching {
-                textToSpeech = TextToSpeech(context.applicationContext) { status ->
-                    ttsReady = status == TextToSpeech.SUCCESS
-                    if (ttsReady) {
-                        ensureSpanishLocaleOnEngine()
-                        refreshVoices()
-                        applyPreferredOrBestVoice()
-                        textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                            override fun onStart(utteranceId: String?) {
-                                val id = utteranceId ?: return
-                                if (id != activeUtteranceId) return
-                                _isSpeaking.value = true
-                                startSpeakingEnvelope()
-                            }
+        mainHandler.post { initTextToSpeech() }
+    }
 
-                            override fun onDone(utteranceId: String?) {
-                                handleBeatFinished(utteranceId)
-                            }
+    private fun initTextToSpeech() {
+        if (ttsInitializing) return
+        ttsInitializing = true
+        runCatching {
+            textToSpeech = TextToSpeech(context.applicationContext) { status ->
+                ttsInitializing = false
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    runCatching { textToSpeech?.setAudioAttributes(speechAudioAttributes) }
+                    val localeOk = ensureSpanishLocaleOnEngine()
+                    refreshVoices()
+                    applyPreferredOrBestVoice()
+                    textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            val id = utteranceId ?: return
+                            if (id != activeUtteranceId) return
+                            _isSpeaking.value = true
+                            startSpeakingEnvelope()
+                        }
 
-                            @Deprecated("Deprecated in Java")
-                            override fun onError(utteranceId: String?) {
-                                handleBeatFinished(utteranceId)
-                            }
-                        })
+                        override fun onDone(utteranceId: String?) {
+                            handleBeatFinished(utteranceId)
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            handleBeatError(utteranceId, -1)
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            handleBeatError(utteranceId, errorCode)
+                        }
+                    })
+                    OpenJarvisEventBus.emit(
+                        subsystem = EventSubsystem.VOICE,
+                        title = if (spanishLocaleVerified || localeOk) "TTS español listo" else "TTS activo sin voz ES",
+                        detail = "$activeLocalVoiceName ($activeLocalLocaleTag) · $spanishVoicesCount voces ES",
+                        severity = if (spanishLocaleVerified || localeOk) EventSeverity.NOMINAL else EventSeverity.WARNING
+                    )
+                    updateBackendStatusLabel()
+                    val queued = pendingSpeech
+                    pendingSpeech = null
+                    if (queued != null && !mediaSilenceActive && (System.currentTimeMillis() - queued.queuedAtMs) < 12_000L) {
+                        speak(queued.text, queued.onFinished)
                     }
+                } else {
+                    _kokoroStatus.value = "Motor TTS de Android no disponible (código $status)."
+                    OpenJarvisEventBus.emit(
+                        subsystem = EventSubsystem.VOICE,
+                        title = "TTS init error ($status)",
+                        severity = EventSeverity.ERROR
+                    )
+                    pendingSpeech?.onFinished?.invoke()
+                    pendingSpeech = null
                 }
             }
+        }.onFailure { err ->
+            ttsInitializing = false
+            ttsReady = false
+            _kokoroStatus.value = "No se pudo iniciar TTS: ${err.message ?: "error"}"
         }
     }
 
@@ -151,34 +233,141 @@ class VoiceEngine(private val context: Context) {
         speechPitch = pitch.coerceIn(0.75f, 1.32f)
         this.preferOfflineStt = preferOfflineStt
         this.kokoroConfig = kokoro
+        kokoroClient.resetCircuit()
+        updateBackendStatusLabel()
+        mainHandler.post {
+            if (ttsReady) {
+                refreshVoices()
+                applyPreferredOrBestVoice()
+                updateBackendStatusLabel()
+            } else {
+                initTextToSpeech()
+            }
+        }
+    }
+
+    private fun updateBackendStatusLabel() {
+        val k = kokoroConfig
+        val hasKokoroSpanish = KokoroVoiceCatalog.isSpanishVoice(k.voiceId)
+        val cooldown = kokoroClient.cooldownRemainingSec()
+        val kokoroActive = k.enabled && k.isRemoteReady && cooldown == 0L
         _activeVoiceBackend.value = when {
-            kokoro.enabled && kokoro.isRemoteReady -> "KOKORO-82M"
-            kokoro.enabled -> "KOKORO → LOCAL"
-            else -> "LOCAL"
+            kokoroActive -> "KOKORO-82M"
+            k.enabled && k.isRemoteReady && cooldown > 0L -> "LOCAL-ES (COOLDOWN)"
+            !_spanishVoiceMissing.value -> "LOCAL-ES"
+            else -> "LOCAL (SIN ES)"
         }
-        if (kokoro.enabled && kokoro.isRemoteReady) {
-            _kokoroStatus.value = "Kokoro listo · voz ${KokoroVoiceCatalog.find(kokoro.voiceId).label} (${kokoro.voiceId})"
-        } else if (kokoro.enabled) {
-            _kokoroStatus.value = "Respaldo local activo. Añade tu API Key o endpoint Kokoro HTTPS en Ajustes."
+        _kokoroStatus.value = when {
+            kokoroActive && !hasKokoroSpanish ->
+                "Aviso: la voz Kokoro '${k.voiceId}' no es española. Recomendado: ef_dora o em_alex."
+            kokoroActive ->
+                "Kokoro listo · voz ${KokoroVoiceCatalog.find(k.voiceId).label} (${k.voiceId})"
+            k.enabled && k.isRemoteReady && cooldown > 0L ->
+                "Kokoro en pausa (${cooldown}s), usando voz local española: $activeLocalVoiceName ($activeLocalLocaleTag)."
+            _spanishVoiceMissing.value ->
+                "Falta paquete de voz española en Android. Pulsa 'Instalar voces ES' o configura Kokoro HTTPS."
+            k.enabled ->
+                "Voz local ES activa: $activeLocalVoiceName ($activeLocalLocaleTag) · $spanishVoicesCount voces ES."
+            else ->
+                "Voz local ES activa: $activeLocalVoiceName ($activeLocalLocaleTag)."
+        }
+    }
+
+    fun getDiagnostics(): VoiceDiagnostics {
+        val k = kokoroConfig
+        val enginePkg = runCatching { textToSpeech?.defaultEngine.orEmpty() }.getOrDefault("")
+        return VoiceDiagnostics(
+            activeBackend = _activeVoiceBackend.value,
+            ttsInitialized = ttsReady,
+            ttsEnginePackage = enginePkg.ifBlank { "sistema" },
+            activeVoiceName = activeLocalVoiceName,
+            activeLocaleTag = activeLocalLocaleTag,
+            spanishVoicesCount = spanishVoicesCount,
+            spanishVoiceMissing = _spanishVoiceMissing.value,
+            kokoroEnabled = k.enabled,
+            kokoroRemoteReady = k.isRemoteReady,
+            kokoroVoiceId = k.voiceId,
+            kokoroIsSpanishVoice = KokoroVoiceCatalog.isSpanishVoice(k.voiceId),
+            kokoroCooldownSec = kokoroClient.cooldownRemainingSec(),
+            kokoroLastLatencyMs = kokoroClient.lastLatencyMs(),
+            mediaSilenced = mediaSilenceActive,
+            statusSummary = _kokoroStatus.value
+        )
+    }
+
+    fun buildInstallTtsDataIntent(): Intent {
+        return Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun testLocalSpanishVoice(onResult: (String) -> Unit = {}) {
+        clearMediaSilence()
+        if (!ttsReady) {
+            initTextToSpeech()
+            val msg = "Inicializando motor de voz Android. Reintentando en un momento..."
+            _kokoroStatus.value = msg
+            onResult(msg)
+            pendingSpeech = PendingSpeech(
+                text = "Prueba de voz local en español completada. Soy Capitán, listo para asistirte.",
+                onFinished = {},
+                queuedAtMs = System.currentTimeMillis()
+            )
+            return
+        }
+        refreshVoices()
+        applyPreferredOrBestVoice()
+        val msg = if (_spanishVoiceMissing.value) {
+            "Sin voz española nativa detectada; probando salida de respaldo (${activeLocalLocaleTag})."
         } else {
-            _kokoroStatus.value = "Motor local Android activo."
+            "Probando voz española local: $activeLocalVoiceName ($activeLocalLocaleTag)."
         }
-        mainHandler.post { applyPreferredOrBestVoice() }
+        _kokoroStatus.value = msg
+        onResult(msg)
+        val beats = SpeechProsodyEngine.buildBeats("Hola jefe. Esta es una prueba de mi voz en español. Todo está operativo.")
+        cancelPendingBeat()
+        cancelPrefetch()
+        kokoroJob?.cancel()
+        kokoroClient.cancelActive()
+        releaseKokoroPlayer()
+        val sid = sessionSeq.incrementAndGet()
+        activeSessionId = sid
+        activeBeats = beats
+        onSpeakFinished = null
+        mainHandler.post {
+            if (!mediaSilenceActive && activeSessionId == sid && beats.isNotEmpty()) {
+                speakBeatLocalTts(sid, beats[0], 0)
+            }
+        }
     }
 
     fun testKokoroVoice(config: KokoroConfig, onResult: (String) -> Unit = {}) {
         clearMediaSilence()
+        kokoroClient.resetCircuit()
         val profile = KokoroVoiceCatalog.find(config.voiceId)
+        if (!config.isRemoteReady) {
+            val fallbackMsg = "Falta API Key para Kokoro (${profile.label}). Probando voz española local."
+            _kokoroStatus.value = fallbackMsg
+            testLocalSpanishVoice { onResult("$fallbackMsg $it") }
+            return
+        }
         _kokoroStatus.value = "Sintetizando prueba con Kokoro (${profile.label})..."
         kokoroJob?.cancel()
         kokoroClient.cancelActive()
         kokoroJob = engineScope.launch {
-            val sample = "Hola, jefe. Soy Capitán usando el motor neuronal Kokoro."
-            when (val res = kokoroClient.synthesize(sample, config, speechRate)) {
+            val sample = "Hola, jefe. Soy Capitán usando el motor neuronal Kokoro en español."
+            when (val res = kokoroClient.synthesize(sample, config, speechRate, bypassCooldown = true)) {
                 is KokoroSynthesisResult.Success -> {
                     _activeVoiceBackend.value = "KOKORO-82M"
                     val msg = "Kokoro ${profile.id} conectado · ${res.latencyMs} ms"
                     _kokoroStatus.value = msg
+                    OpenJarvisEventBus.emit(
+                        subsystem = EventSubsystem.VOICE,
+                        title = "Prueba Kokoro OK",
+                        detail = "${profile.id} · ${res.latencyMs} ms",
+                        latencyMs = res.latencyMs,
+                        severity = EventSeverity.NOMINAL
+                    )
                     onResult(msg)
                     val sid = sessionSeq.incrementAndGet()
                     activeSessionId = sid
@@ -190,9 +379,10 @@ class VoiceEngine(private val context: Context) {
                     })
                 }
                 is KokoroSynthesisResult.Failure -> {
-                    _activeVoiceBackend.value = if (config.enabled) "KOKORO → LOCAL" else "LOCAL"
-                    _kokoroStatus.value = res.message
-                    onResult(res.message)
+                    updateBackendStatusLabel()
+                    _kokoroStatus.value = "${res.message} · usando respaldo español local."
+                    onResult("${res.message} · usando respaldo español local.")
+                    testLocalSpanishVoice()
                 }
             }
         }
@@ -204,16 +394,24 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun refreshVoices() {
-        val voices = runCatching { textToSpeech?.voices }.getOrNull() ?: return
+        val tts = textToSpeech ?: return
+        val voices = runCatching { tts.voices }.getOrNull().orEmpty()
         val ranked = rankSpanishVoices(voices)
-        _availableVoices.value = ranked.take(18).map { v ->
+        spanishVoicesCount = ranked.size
+        _availableVoices.value = ranked.take(20).map { v ->
             val offline = !v.isNetworkConnectionRequired
-            val tag = if (v.quality >= Voice.QUALITY_VERY_HIGH) "HD" else if (offline) "Offline" else "Red"
+            val installed = isVoiceInstalled(v)
+            val tag = when {
+                !installed -> "Descarga"
+                v.quality >= Voice.QUALITY_VERY_HIGH -> "HD"
+                offline -> "Offline"
+                else -> "Red"
+            }
             VoiceOption(
                 name = v.name,
                 label = "${v.locale.displayLanguage} (${v.locale.country.ifBlank { v.locale.language }}) · $tag",
                 localeTag = v.locale.toLanguageTag(),
-                isOffline = offline
+                isOffline = offline && installed
             )
         }
     }
@@ -233,6 +431,10 @@ class VoiceEngine(private val context: Context) {
             Locale.forLanguageTag("es-MX"),
             Locale.forLanguageTag("es-419"),
             Locale.forLanguageTag("es-US"),
+            Locale.forLanguageTag("es-CO"),
+            Locale.forLanguageTag("es-AR"),
+            Locale.forLanguageTag("es-CL"),
+            Locale.forLanguageTag("es-PE"),
             Locale.forLanguageTag("es-ES"),
             Locale.forLanguageTag("es")
         )
@@ -242,6 +444,7 @@ class VoiceEngine(private val context: Context) {
                 res == TextToSpeech.LANG_COUNTRY_AVAILABLE ||
                 res == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE
             ) {
+                activeLocalLocaleTag = loc.toLanguageTag()
                 return true
             }
         }
@@ -251,12 +454,11 @@ class VoiceEngine(private val context: Context) {
     private fun rankSpanishVoices(voices: Set<Voice>): List<Voice> {
         val spanish = voices.filter { isSpanishLocale(it.locale) }
         if (spanish.isEmpty()) return emptyList()
-        val installedSpanish = spanish.filter { isVoiceInstalled(it) }
-        val pool = if (installedSpanish.isNotEmpty()) installedSpanish else spanish
-        return pool.sortedWith(
+        return spanish.sortedWith(
             compareByDescending<Voice> { voice ->
                 var score = 0
-                if (isVoiceInstalled(voice)) score += 300
+                if (isVoiceInstalled(voice)) score += 400
+                if (!voice.isNetworkConnectionRequired) score += 60
                 if (voice.quality >= Voice.QUALITY_VERY_HIGH) score += 50
                 else if (voice.quality >= Voice.QUALITY_HIGH) score += 35
                 else if (voice.quality >= Voice.QUALITY_NORMAL) score += 15
@@ -265,13 +467,12 @@ class VoiceEngine(private val context: Context) {
                     "MX" -> 28
                     "419" -> 26
                     "US" -> 24
-                    "CO", "AR", "CL" -> 18
+                    "CO", "AR", "CL", "PE" -> 18
                     "ES" -> 16
                     else -> 8
                 }
                 val lower = voice.name.lowercase(Locale.ROOT)
                 if (lower.contains("neural") || lower.contains("wavenet") || lower.contains("studio")) score += 30
-                if (!voice.isNetworkConnectionRequired) score += 20
                 score
             }.thenBy { it.name }
         )
@@ -283,40 +484,72 @@ class VoiceEngine(private val context: Context) {
         runCatching {
             val voices = tts.voices.orEmpty()
             val rankedSpanish = rankSpanishVoices(voices)
-            val chosen = if (preferredVoiceName.isNotBlank()) {
-                voices.firstOrNull {
-                    it.name == preferredVoiceName && isVoiceInstalled(it) && isSpanishLocale(it.locale)
-                } ?: rankedSpanish.firstOrNull { isVoiceInstalled(it) }
-            } else {
-                rankedSpanish.firstOrNull { isVoiceInstalled(it) }
+            spanishVoicesCount = rankedSpanish.size
+
+            val defaultVoice = runCatching { tts.defaultVoice }.getOrNull()
+            val preferred = if (preferredVoiceName.isNotBlank()) {
+                voices.firstOrNull { it.name == preferredVoiceName && isSpanishLocale(it.locale) }
+            } else null
+
+            val candidateList = buildList {
+                if (preferred != null) add(preferred)
+                addAll(rankedSpanish.filter { isVoiceInstalled(it) })
+                if (defaultVoice != null && isSpanishLocale(defaultVoice.locale)) add(defaultVoice)
+                addAll(rankedSpanish.filter { !isVoiceInstalled(it) })
+            }.distinctBy { it.name }
+
+            for (candidate in candidateList) {
+                val langRes = runCatching { tts.setLanguage(candidate.locale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                val voiceSet = runCatching { tts.voice = candidate }.isSuccess
+                if (voiceSet && langRes >= TextToSpeech.LANG_AVAILABLE) {
+                    activeLocalVoiceName = candidate.name
+                    activeLocalLocaleTag = candidate.locale.toLanguageTag()
+                    spanishConfigured = true
+                    break
+                }
             }
-            if (chosen != null) {
-                tts.setLanguage(chosen.locale)
-                tts.voice = chosen
-                spanishConfigured = true
-            } else {
+
+            if (!spanishConfigured) {
                 spanishConfigured = ensureSpanishLocaleOnEngine()
+                val activeVoice = runCatching { tts.voice }.getOrNull()
+                if (activeVoice != null) {
+                    activeLocalVoiceName = activeVoice.name
+                    activeLocalLocaleTag = activeVoice.locale?.toLanguageTag().orEmpty().ifBlank { activeLocalLocaleTag }
+                    if (isSpanishLocale(activeVoice.locale)) spanishConfigured = true
+                }
             }
         }.onFailure {
             spanishConfigured = ensureSpanishLocaleOnEngine()
         }
+        spanishLocaleVerified = spanishConfigured
         _spanishVoiceMissing.value = !spanishConfigured
-        if (!spanishConfigured && !(kokoroConfig.enabled && kokoroConfig.isRemoteReady)) {
-            _kokoroStatus.value = "No hay voz española instalada en Android. Instala 'Español' en Síntesis de voz o configura Kokoro."
-        }
         runCatching { tts.setSpeechRate((speechRate + moodRateOffset).coerceIn(0.68f, 1.58f)) }
         runCatching { tts.setPitch((speechPitch + moodPitchOffset).coerceIn(0.75f, 1.32f)) }
+    }
+
+    private fun handleBeatError(utteranceId: String?, errorCode: Int) {
+        val id = utteranceId ?: return
+        val session = activeSessionId
+        if (!id.startsWith("cap_${session}_") || id != activeUtteranceId) return
+        OpenJarvisEventBus.emit(
+            subsystem = EventSubsystem.VOICE,
+            title = "Error TTS ($errorCode)",
+            detail = "Avanzando al siguiente fragmento",
+            severity = EventSeverity.WARNING
+        )
+        handleBeatFinished(utteranceId)
     }
 
     private fun handleBeatFinished(utteranceId: String?) {
         val id = utteranceId ?: return
         val session = activeSessionId
         if (!id.startsWith("cap_${session}_") || id != activeUtteranceId) return
+        cancelBeatWatchdog()
         val beats = activeBeats
         val finishedIdx = activeBeatIndex
         val nextIdx = finishedIdx + 1
         if (nextIdx < beats.size && !mediaSilenceActive) {
-            val pauseMs = beats.getOrNull(finishedIdx)?.pauseAfterMs ?: 180L
+            val pauseMs = beats.getOrNull(finishedIdx)?.pauseAfterMs ?: 120L
             val task = Runnable {
                 if (activeSessionId == session && !mediaSilenceActive) {
                     speakBeat(session, beats, nextIdx)
@@ -331,6 +564,8 @@ class VoiceEngine(private val context: Context) {
 
     private fun finishSession(sessionId: Int) {
         if (sessionId != activeSessionId) return
+        cancelBeatWatchdog()
+        cancelPrefetch()
         stopSpeakingEnvelope()
         releaseKokoroPlayer()
         abandonAudioFocusIfHeld()
@@ -341,6 +576,54 @@ class VoiceEngine(private val context: Context) {
         val callback = onSpeakFinished
         onSpeakFinished = null
         callback?.let { cb -> mainHandler.post { cb() } }
+    }
+
+    private fun scheduleBeatWatchdog(sessionId: Int, utteranceId: String, spokenText: String) {
+        cancelBeatWatchdog()
+        // Generous safety timeout so broken TTS engines never freeze _isSpeaking = true permanently.
+        val expectedMs = ((spokenText.length * 95L) / speechRate.coerceAtLeast(0.7f)).toLong()
+        val timeoutMs = (expectedMs + 6_500L).coerceIn(7_000L, 38_000L)
+        val task = Runnable {
+            if (activeSessionId == sessionId && activeUtteranceId == utteranceId && _isSpeaking.value) {
+                OpenJarvisEventBus.emit(
+                    subsystem = EventSubsystem.VOICE,
+                    title = "Watchdog TTS liberado",
+                    detail = utteranceId,
+                    severity = EventSeverity.WARNING
+                )
+                handleBeatFinished(utteranceId)
+            }
+        }
+        beatWatchdog = task
+        mainHandler.postDelayed(task, timeoutMs)
+    }
+
+    private fun cancelBeatWatchdog() {
+        beatWatchdog?.let { mainHandler.removeCallbacks(it) }
+        beatWatchdog = null
+    }
+
+    private fun cancelPrefetch() {
+        val job = prefetchJob
+        prefetchJob = null
+        prefetchSessionId = -1
+        prefetchBeatIndex = -1
+        job?.cancel()
+    }
+
+    private fun maybePrefetchNextKokoroBeat(sessionId: Int, beats: List<ProsodyBeat>, nextIndex: Int) {
+        val config = kokoroConfig
+        if (!config.enabled || !config.isRemoteReady || kokoroClient.isCircuitOpen(config)) return
+        if (nextIndex !in beats.indices || mediaSilenceActive || activeSessionId != sessionId) return
+        if (prefetchSessionId == sessionId && prefetchBeatIndex == nextIndex && prefetchJob != null) return
+        cancelPrefetch()
+        val nextBeat = beats[nextIndex]
+        val rate = ((speechRate + moodRateOffset) * nextBeat.rateMultiplier).coerceIn(0.68f, 1.50f)
+        prefetchSessionId = sessionId
+        prefetchBeatIndex = nextIndex
+        prefetchJob = engineScope.async(Dispatchers.IO) {
+            kokoroClient.synthesize(nextBeat.spokenText, config, rate)
+        }
     }
 
     private fun speakBeat(sessionId: Int, beats: List<ProsodyBeat>, index: Int) {
@@ -358,11 +641,18 @@ class VoiceEngine(private val context: Context) {
         _activeSpokenSegment.value = beat.displayText
 
         val config = kokoroConfig
-        if (config.enabled && config.isRemoteReady) {
+        val canTryKokoro = config.enabled && config.isRemoteReady && !kokoroClient.isCircuitOpen(config)
+        if (canTryKokoro) {
             val rate = ((speechRate + moodRateOffset) * beat.rateMultiplier).coerceIn(0.68f, 1.50f)
+            val pre = if (prefetchSessionId == sessionId && prefetchBeatIndex == index) prefetchJob else null
+            if (pre != null) {
+                prefetchJob = null
+                prefetchSessionId = -1
+                prefetchBeatIndex = -1
+            }
             kokoroJob?.cancel()
             kokoroJob = engineScope.launch {
-                val res = kokoroClient.synthesize(beat.spokenText, config, rate)
+                val res = pre?.await() ?: kokoroClient.synthesize(beat.spokenText, config, rate)
                 if (mediaSilenceActive || sessionId != activeSessionId) {
                     if (res is KokoroSynthesisResult.Success) runCatching { res.audioFile.delete() }
                     return@launch
@@ -371,6 +661,8 @@ class VoiceEngine(private val context: Context) {
                     is KokoroSynthesisResult.Success -> {
                         _activeVoiceBackend.value = "KOKORO-82M"
                         _kokoroStatus.value = "Kokoro ${res.voiceId} · ${res.latencyMs} ms"
+                        // Pipeline: prefetch the NEXT sentence while this audio plays!
+                        maybePrefetchNextKokoroBeat(sessionId, beats, index + 1)
                         playKokoroFile(sessionId, res.audioFile) {
                             val nextIdx = index + 1
                             if (nextIdx < beats.size && !mediaSilenceActive && activeSessionId == sessionId) {
@@ -387,8 +679,7 @@ class VoiceEngine(private val context: Context) {
                         }
                     }
                     is KokoroSynthesisResult.Failure -> {
-                        _activeVoiceBackend.value = "KOKORO → LOCAL"
-                        _kokoroStatus.value = "${res.message} (usando respaldo local)"
+                        updateBackendStatusLabel()
                         speakBeatLocalTts(sessionId, beat, index)
                     }
                 }
@@ -403,34 +694,45 @@ class VoiceEngine(private val context: Context) {
         if (mediaSilenceActive || sessionId != activeSessionId) return
         val tts = textToSpeech
         if (tts == null || !ttsReady) {
+            // Re-init TTS instead of dropping speech forever.
+            initTextToSpeech()
             finishSession(sessionId)
             return
         }
         val currentVoiceIsSpanish = runCatching { isSpanishLocale(tts.voice?.locale) }.getOrDefault(false)
-        if (!currentVoiceIsSpanish) {
+        if (!currentVoiceIsSpanish && !spanishLocaleVerified) {
             applyPreferredOrBestVoice()
         }
-        val verifiedSpanish = runCatching {
+        val verifiedSpanish = spanishLocaleVerified || runCatching {
             isSpanishLocale(tts.voice?.locale) || isSpanishLocale(tts.language)
         }.getOrDefault(false)
-        if (_spanishVoiceMissing.value || !verifiedSpanish) {
-            _kokoroStatus.value = "Voz española no instalada en este dispositivo. Instala el paquete 'Español' en Síntesis de voz o configura Kokoro."
-            finishSession(sessionId)
-            return
+
+        if (!verifiedSpanish) {
+            // Last-resort safeguard: request es-MX and still speak so the assistant is NEVER completely mute.
+            runCatching { tts.setLanguage(Locale.forLanguageTag("es-MX")) }
+            _spanishVoiceMissing.value = true
+            updateBackendStatusLabel()
         }
+
         val uttId = "cap_${sessionId}_$index"
         activeUtteranceId = uttId
         val rate = ((speechRate + moodRateOffset) * beat.rateMultiplier).coerceIn(0.68f, 1.55f)
         val pitch = ((speechPitch + moodPitchOffset) * beat.pitchMultiplier).coerceIn(0.75f, 1.32f)
+        runCatching { tts.setAudioAttributes(speechAudioAttributes) }
         runCatching { tts.setSpeechRate(rate) }
         runCatching { tts.setPitch(pitch) }
+        requestAssistantAudioFocus()
         val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, if (beat.emotionTag == "WARM") 0.96f else 1.0f)
         }
         val queued = runCatching { tts.speak(beat.spokenText, mode, params, uttId) }.getOrDefault(TextToSpeech.ERROR)
         if (queued == TextToSpeech.ERROR) {
-            handleBeatFinished(uttId)
+            handleBeatError(uttId, TextToSpeech.ERROR)
+        } else {
+            _isSpeaking.value = true
+            startSpeakingEnvelope()
+            scheduleBeatWatchdog(sessionId, uttId, beat.spokenText)
         }
     }
 
@@ -448,12 +750,7 @@ class VoiceEngine(private val context: Context) {
         requestAssistantAudioFocus()
         runCatching {
             val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
+                setAudioAttributes(speechAudioAttributes)
                 setDataSource(file.absolutePath)
                 setOnPreparedListener { player ->
                     if (mediaSilenceActive || sessionId != activeSessionId) {
@@ -595,16 +892,25 @@ class VoiceEngine(private val context: Context) {
     fun speak(text: String, onFinished: () -> Unit = {}) {
         if (mediaSilenceActive) {
             _activeSpokenSegment.value = ""
+            onFinished()
             return
         }
         val beats = SpeechProsodyEngine.buildBeats(text)
-        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady
-        if (beats.isEmpty() || (!ttsReady && !canUseKokoro)) {
+        if (beats.isEmpty()) {
             _activeSpokenSegment.value = ""
             onFinished()
             return
         }
+        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady && !kokoroClient.isCircuitOpen(kokoroConfig)
+        if (!ttsReady && !canUseKokoro) {
+            // Queue instead of silently dropping replies during TTS startup!
+            pendingSpeech = PendingSpeech(text, onFinished, System.currentTimeMillis())
+            initTextToSpeech()
+            return
+        }
         cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
         kokoroJob?.cancel()
         kokoroClient.cancelActive()
         releaseKokoroPlayer()
@@ -622,9 +928,11 @@ class VoiceEngine(private val context: Context) {
     fun speakQuickStatus(phrase: String) {
         if (mediaSilenceActive || _isListening.value || _isSpeaking.value) return
         val beats = SpeechProsodyEngine.buildBeats(phrase)
-        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady
+        val canUseKokoro = kokoroConfig.enabled && kokoroConfig.isRemoteReady && !kokoroClient.isCircuitOpen(kokoroConfig)
         if (beats.isEmpty() || (!ttsReady && !canUseKokoro)) return
         cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
         val sessionId = sessionSeq.incrementAndGet()
         activeSessionId = sessionId
         activeBeats = beats
@@ -637,7 +945,6 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun silenceForMediaOrAppLaunch() {
-        // Idempotent! Never spam abandonAudioFocus() or textToSpeech.stop() while a WebView video is already playing.
         val hadActiveAudio = _isSpeaking.value || _isListening.value || kokoroPlayer != null ||
             activeBeats.isNotEmpty() || hasAudioFocus || kokoroJob?.isActive == true
         if (mediaSilenceActive && !hadActiveAudio) {
@@ -645,7 +952,10 @@ class VoiceEngine(private val context: Context) {
         }
         mediaSilenceActive = true
         _isMediaSilenced.value = true
+        pendingSpeech = null
         cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
         kokoroJob?.cancel()
         kokoroJob = null
         kokoroClient.cancelActive()
@@ -676,7 +986,10 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun stopSpeaking() {
+        pendingSpeech = null
         cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
         kokoroJob?.cancel()
         kokoroJob = null
         kokoroClient.cancelActive()
@@ -701,12 +1014,7 @@ class VoiceEngine(private val context: Context) {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
+                    .setAudioAttributes(speechAudioAttributes)
                     .setOnAudioFocusChangeListener { change ->
                         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
                             stopSpeaking()
@@ -743,7 +1051,10 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun release() {
+        pendingSpeech = null
         cancelPendingBeat()
+        cancelBeatWatchdog()
+        cancelPrefetch()
         kokoroJob?.cancel()
         kokoroClient.cancelActive()
         engineScope.cancel()

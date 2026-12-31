@@ -243,6 +243,7 @@ private fun CapitainRoot(
     val isMediaSilenced by viewModel.isMediaSilenced.collectAsStateWithLifecycle()
     val activeVoiceBackend by viewModel.activeVoiceBackend.collectAsStateWithLifecycle()
     val kokoroStatus by viewModel.kokoroStatus.collectAsStateWithLifecycle()
+    val spanishVoiceMissing by viewModel.spanishVoiceMissing.collectAsStateWithLifecycle()
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val sensors by viewModel.sensors.collectAsStateWithLifecycle()
     val latestUndo by viewModel.latestUndo.collectAsStateWithLifecycle()
@@ -718,6 +719,10 @@ private fun CapitainRoot(
                                 kokoroStatus = kokoroStatus,
                                 onSaveKokoroApiKey = { viewModel.saveKokoroApiKey(it) },
                                 onTestKokoro = { viewModel.testKokoroVoice() },
+                                spanishVoiceMissing = spanishVoiceMissing,
+                                onTestLocalSpanishVoice = { viewModel.testLocalSpanishVoice() },
+                                onInstallSpanishVoices = { viewModel.openInstallTtsData() },
+                                onRunEnvironmentReport = { viewModel.runEnvironmentReport("SETTINGS") },
                                 openRouterPool = uiState.openRouterPool,
                                 jarvTelemetry = uiState.jarvTelemetry,
                                 onRefreshFreeModels = { viewModel.refreshOpenRouterFreeModels() },

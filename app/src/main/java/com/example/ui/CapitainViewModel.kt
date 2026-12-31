@@ -92,6 +92,8 @@ import com.example.voice.CapitainVoiceService
 import com.example.voice.KokoroConfig
 import com.example.voice.VoiceOption
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -175,6 +177,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     private val sensorsEngine = app.sensorsEngine
     private val weatherEngine = app.weatherEngine
     private val mediaEngine = app.mediaEngine
+    private val environmentEngine = app.environmentEngine
     private val toolBus = app.toolBus
     private val voice = app.voiceEngine
 
@@ -199,6 +202,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     val isMediaSilenced: StateFlow<Boolean> = voice.isMediaSilenced
     val activeVoiceBackend: StateFlow<String> = voice.activeVoiceBackend
     val kokoroStatus: StateFlow<String> = voice.kokoroStatus
+    val spanishVoiceMissing: StateFlow<Boolean> = voice.spanishVoiceMissing
     val availableVoices: StateFlow<List<VoiceOption>> = voice.availableVoices
     val shizukuSnapshot: StateFlow<ShizukuSnapshot> = shizuku.snapshot
     val sensors: StateFlow<SensorSnapshot> = sensorsEngine.state
@@ -403,6 +407,21 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         )
         voice.testKokoroVoice(cfg) { msg ->
             _uiState.value = _uiState.value.copy(statusMessage = msg)
+        }
+    }
+
+    fun testLocalSpanishVoice() {
+        voice.testLocalSpanishVoice { msg ->
+            _uiState.value = _uiState.value.copy(statusMessage = msg)
+        }
+    }
+
+    fun openInstallTtsData() {
+        val ok = runCatching { app.startActivity(voice.buildInstallTtsDataIntent()) }.isSuccess
+        if (!ok) {
+            _uiState.value = _uiState.value.copy(
+                statusMessage = "Abre Ajustes de Android → Sistema → Texto a voz para instalar Español."
+            )
         }
     }
 
@@ -651,6 +670,20 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 is DeterministicMatch.MorningBriefRequest -> {
                     voice.clearMediaSilence()
                     runMorningBrief(actor)
+                    return@launch
+                }
+                is DeterministicMatch.EnvironmentReportRequest -> {
+                    voice.clearMediaSilence()
+                    runEnvironmentReport(actor)
+                    return@launch
+                }
+                is DeterministicMatch.VoiceTestRequest -> {
+                    voice.clearMediaSilence()
+                    val diag = voice.getDiagnostics()
+                    val summary = "Motor activo: ${diag.activeBackend}, voz ${diag.activeVoiceName} (${diag.activeLocaleTag}), ${diag.spanishVoicesCount} voces en español detectadas."
+                    repository.addEpisode(input, summary, "voice-diag")
+                    _uiState.value = _uiState.value.copy(statusMessage = summary)
+                    testLocalSpanishVoice()
                     return@launch
                 }
                 is DeterministicMatch.DeepResearchRequest -> {
@@ -2139,19 +2172,23 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             ),
             godsEyeState = seedState
         )
-        val bundle = godsEyeEngine.fetchLayers(region, layers, forceRefresh = false)
+        val searchQuery = if (region.code == "WORLD") {
+            "noticias mundiales de hoy panorama global"
+        } else {
+            "noticias ${region.name} hoy"
+        }
+        // Fetch live God's Eye telemetry and news sources in parallel to cut report latency in half.
+        val (bundle, searchRes) = coroutineScope {
+            val bundleDef = async { godsEyeEngine.fetchLayers(region, layers, forceRefresh = false) }
+            val searchDef = async { runCatching { scraper.search(searchQuery, maxResults = 4) }.getOrNull() }
+            bundleDef.await() to searchDef.await()
+        }
         val liveState = seedState.copy(
             entities = bundle.entities,
             layerStatuses = bundle.statuses,
             isLoading = false,
             lastUpdatedMs = System.currentTimeMillis()
         )
-        val searchQuery = if (region.code == "WORLD") {
-            "noticias mundiales de hoy panorama global"
-        } else {
-            "noticias ${region.name} hoy"
-        }
-        val searchRes = runCatching { scraper.search(searchQuery, maxResults = 4) }.getOrNull()
         val extraPanels = mutableListOf<ReportPanel>()
         bundle.statuses.values.forEach { st ->
             extraPanels += ReportPanel(
@@ -2286,6 +2323,42 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 subtitle = "Resumen ejecutivo local (sin mapa)",
                 summary = "Aquí tienes tu panorama rápido del día, jefe.",
                 modelUsed = "openjarvis-brief",
+                extraPanels = panels,
+                godsEyeState = null
+            )
+        }
+    }
+
+    fun runEnvironmentReport(actor: String = "UI") {
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            val snap = shizuku.refreshState()
+            val consents = repository.getAcceptedConsentIds()
+            val activeTools = toolBus.getActiveToolNames(consents, snap.isConnected).size
+            val env = environmentEngine.collect(
+                shizukuSnapshot = snap,
+                voiceDiagnostics = voice.getDiagnostics(),
+                openRouterPool = openRouter.getPoolSnapshot(),
+                consentedCount = consents.size,
+                activeToolsCount = activeTools,
+                forceRefresh = true
+            )
+            val latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            OpenJarvisEventBus.emit(
+                subsystem = EventSubsystem.BRIEFING,
+                title = "Reporte de entorno listo",
+                detail = "${env.healthWarnings.size} aviso(s) · voz ${env.voice.activeBackend}",
+                latencyMs = latencyMs,
+                severity = if (env.healthWarnings.isEmpty()) EventSeverity.NOMINAL else EventSeverity.WARNING
+            )
+            val spoken = environmentEngine.toSpokenSummary(env)
+            val panels = environmentEngine.toReportPanels(env)
+            repository.addEpisode("Reporte de entorno", spoken, "native-env-report")
+            openGeneratedReport(
+                title = "Reporte de entorno",
+                subtitle = "Hardware, voz española, Ubuntu, Shizuku y comunicación (${latencyMs} ms)",
+                summary = spoken,
+                modelUsed = "native-env-report",
                 extraPanels = panels,
                 godsEyeState = null
             )
@@ -2674,6 +2747,17 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         val messages = JSONArray()
         val facts = repository.getAllFacts()
         val activeToolNames = toolBus.getActiveToolNames(consentedIds, snap.isConnected)
+        val envCtx = runCatching {
+            val envSnap = environmentEngine.collect(
+                shizukuSnapshot = snap,
+                voiceDiagnostics = voice.getDiagnostics(),
+                openRouterPool = openRouter.getPoolSnapshot(),
+                consentedCount = consentedIds.size,
+                activeToolsCount = activeToolNames.size,
+                forceRefresh = false
+            )
+            environmentEngine.toPromptContext(envSnap)
+        }.getOrDefault("")
         val systemPrompt = PersonaContract.buildSystemPrompt(
             shizukuSnapshot = snap,
             consentedCategoryIds = consentedIds,
@@ -2682,7 +2766,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
             androidSdk = Build.VERSION.SDK_INT,
             mood = _uiState.value.mood,
-            interactionMode = interactionMode
+            interactionMode = interactionMode,
+            environmentContext = envCtx
         )
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         repository.getRecentEpisodes(6).forEach { ep ->

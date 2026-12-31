@@ -6,13 +6,22 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
+import com.example.brain.EventSeverity
+import com.example.brain.EventSubsystem
+import com.example.brain.OpenJarvisEventBus
+import com.example.brain.OpenRouterPoolSnapshot
 import com.example.data.ActionUndoManager
 import com.example.data.CapitainRepository
 import com.example.scraper.WebScraperEngine
 import com.example.shell.PlaybookStep
 import com.example.shell.WorkspaceShellEngine
 import com.example.shizuku.ShizukuGateway
+import com.example.system.EnvironmentReportEngine
 import com.example.system.HumanTypingEngine
+import com.example.voice.VoiceDiagnostics
+import com.example.voice.VoiceEngine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,7 +48,10 @@ class ToolBus(
     private val scraper: WebScraperEngine,
     private val repository: CapitainRepository,
     private val deviceHandlers: DeviceToolHandlers,
-    private val undoManager: ActionUndoManager
+    private val undoManager: ActionUndoManager,
+    private val environmentEngine: EnvironmentReportEngine? = null,
+    private val voiceEngine: VoiceEngine? = null,
+    private val openRouterPoolProvider: () -> OpenRouterPoolSnapshot = { OpenRouterPoolSnapshot() }
 ) {
     private val packageRegex = Regex("""^[a-zA-Z0-9._]+$""")
     private val permissionRegex = Regex("""^android\.permission\.[A-Z0-9_]+$""")
@@ -95,8 +107,41 @@ class ToolBus(
         onProgress: (Float, String) -> Unit = { _, _ -> },
         onOpenWindow: (urlOrQuery: String, title: String, kind: String, autoPlay: Boolean) -> Unit = { _, _, _, _ -> }
     ): ToolExecutionResult {
+        val startedMs = System.currentTimeMillis()
         val args = runCatching { JSONObject(argsJson) }.getOrElse { JSONObject() }
 
+        val result = dispatchTool(toolName, args, argsJson, actor, modelUsed, confirmed, onProgress, onOpenWindow)
+        val latencyMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        val (statusLabel, transportLabel, detailText, severity) = when (result) {
+            is ToolExecutionResult.Completed -> listOf("OK", result.transport, result.summary, EventSeverity.NOMINAL)
+            is ToolExecutionResult.NeedsConfirmation -> listOf("CONFIRM", "AUTH", result.request.title, EventSeverity.WARNING)
+            is ToolExecutionResult.Denied -> listOf("DENIED", "GUARD", result.reason, EventSeverity.WARNING)
+        }
+        val status = statusLabel as String
+        val transport = transportLabel as String
+        val detail = (detailText as String).take(120)
+        val sev = severity as EventSeverity
+        environmentEngine?.recordToolCall(toolName, transport, status, latencyMs, detail)
+        OpenJarvisEventBus.emit(
+            subsystem = EventSubsystem.TOOL,
+            title = "$toolName [$status]",
+            detail = "$transport · $detail",
+            latencyMs = latencyMs,
+            severity = sev
+        )
+        return result
+    }
+
+    private suspend fun dispatchTool(
+        toolName: String,
+        args: JSONObject,
+        argsJson: String,
+        actor: String,
+        modelUsed: String,
+        confirmed: Boolean,
+        onProgress: (Float, String) -> Unit,
+        onOpenWindow: (urlOrQuery: String, title: String, kind: String, autoPlay: Boolean) -> Unit
+    ): ToolExecutionResult {
         return when (toolName) {
             "web_search" -> handleWebSearch(args, actor, modelUsed, onProgress)
             "web_extract" -> handleWebExtract(args, actor, modelUsed, onProgress)
@@ -104,6 +149,7 @@ class ToolBus(
             "remember_fact" -> handleRememberFact(args, actor, modelUsed)
             "forget_fact" -> handleForgetFact(args, actor, modelUsed)
             "device_status" -> handleDeviceStatus(actor, modelUsed)
+            "environment_report" -> handleEnvironmentReport(args, actor, modelUsed)
             "set_volume" -> handleSetVolume(args, actor, modelUsed)
             "list_installed_apps" -> handleListInstalledApps(args, actor, modelUsed)
             "get_weather" -> deviceHandlers.handleWeather(args, actor, modelUsed)
@@ -328,15 +374,7 @@ class ToolBus(
             "get_battery_info" -> runPrivileged(toolName, argsJson, ConsentCategory.DIAGNOSTICS_CAPTURE, RiskLevel.LOW, actor, modelUsed, confirmed, "Diagnóstico de batería") {
                 shizuku.execArgv(arrayOf("dumpsys", "battery")).map { it.take(900) }
             }
-            "get_system_telemetry" -> runPrivileged(toolName, argsJson, ConsentCategory.DIAGNOSTICS_CAPTURE, RiskLevel.LOW, actor, modelUsed, confirmed, "Telemetría RAM/almacenamiento") {
-                val mem = shizuku.execArgv(arrayOf("cat", "/proc/meminfo")).getOrDefault("").lineSequence()
-                    .filter { it.startsWith("MemTotal:") || it.startsWith("MemAvailable:") }
-                    .joinToString(" | ")
-                val disk = shizuku.execArgv(arrayOf("df", "-h", "/data")).getOrDefault("").lineSequence().lastOrNull().orEmpty()
-                val batTemp = shizuku.execArgv(arrayOf("dumpsys", "battery")).getOrDefault("").lineSequence()
-                    .firstOrNull { it.trim().startsWith("temperature:") }?.trim().orEmpty()
-                Result.success("RAM: ${mem.ifBlank { "n/d" }}\nAlmacenamiento: ${disk.ifBlank { "n/d" }}\nBatería: ${batTemp.ifBlank { "n/d" }}")
-            }
+            "get_system_telemetry" -> handleFastTelemetry(actor, modelUsed)
             "list_running_tasks" -> runPrivileged(toolName, argsJson, ConsentCategory.DIAGNOSTICS_CAPTURE, RiskLevel.LOW, actor, modelUsed, confirmed, "Apps recientes activas") {
                 val raw = shizuku.execArgv(arrayOf("dumpsys", "activity", "recents")).getOrDefault("")
                 val pkgs = Regex("""baseIntent=.*?cmp=([a-zA-Z0-9._]+)/""")
@@ -611,6 +649,71 @@ class ToolBus(
         )
     }
 
+    private suspend fun handleEnvironmentReport(args: JSONObject, actor: String, modelUsed: String): ToolExecutionResult {
+        val env = environmentEngine ?: return handleDeviceStatus(actor, modelUsed)
+        val snap = shizuku.refreshState()
+        val consents = repository.getAcceptedConsentIds()
+        val voiceDiag = voiceEngine?.getDiagnostics() ?: defaultVoiceDiagnostics()
+        val pool = openRouterPoolProvider()
+        val activeTools = getActiveToolNames(consents, snap.isConnected).size
+        val report = env.collect(
+            shizukuSnapshot = snap,
+            voiceDiagnostics = voiceDiag,
+            openRouterPool = pool,
+            consentedCount = consents.size,
+            activeToolsCount = activeTools,
+            forceRefresh = args.optBoolean("force_refresh", true)
+        )
+        val summary = env.toSpokenSummary(report)
+        repository.appendAudit(actor, "environment_report", "{}", modelUsed, "NATIVE_ENV", "OK", "${report.healthWarnings.size} alertas")
+        return ToolExecutionResult.Completed(summary, env.toJsonString(report), "NATIVE_ENV")
+    }
+
+    private suspend fun handleFastTelemetry(actor: String, modelUsed: String): ToolExecutionResult {
+        val env = environmentEngine ?: return handleDeviceStatus(actor, modelUsed)
+        val snap = shizuku.refreshState()
+        val consents = repository.getAcceptedConsentIds()
+        val voiceDiag = voiceEngine?.getDiagnostics() ?: defaultVoiceDiagnostics()
+        val report = env.collect(
+            shizukuSnapshot = snap,
+            voiceDiagnostics = voiceDiag,
+            openRouterPool = openRouterPoolProvider(),
+            consentedCount = consents.size,
+            activeToolsCount = getActiveToolNames(consents, snap.isConnected).size,
+            forceRefresh = true
+        )
+        val shizukuExtra = if (snap.isConnected && ConsentCategory.DIAGNOSTICS_CAPTURE.id in consents) {
+            coroutineScope {
+                val fgDef = async { runCatching { shizuku.getForegroundPackage() }.getOrDefault("") }
+                val fg = fgDef.await()
+                if (fg.isNotBlank()) "\nPrimer plano (Shizuku): $fg" else ""
+            }
+        } else {
+            ""
+        }
+        val summary = "RAM: ${report.ramFreeMb}/${report.ramTotalMb} MB libres · Almacenamiento: ${String.format(java.util.Locale.US, "%.1f", report.storageFreeGb)}/${String.format(java.util.Locale.US, "%.1f", report.storageTotalGb)} GB · Batería: ${report.batteryPct}% (${report.batteryTempC}°C) · Red: ${report.networkLabel}$shizukuExtra"
+        repository.appendAudit(actor, "get_system_telemetry", "{}", modelUsed, "NATIVE_FAST", "OK", summary.take(120))
+        return ToolExecutionResult.Completed(summary, env.toJsonString(report), "NATIVE_FAST")
+    }
+
+    private fun defaultVoiceDiagnostics(): VoiceDiagnostics = VoiceDiagnostics(
+        activeBackend = "DESCONOCIDO",
+        ttsInitialized = false,
+        ttsEnginePackage = "sistema",
+        activeVoiceName = "desconocida",
+        activeLocaleTag = "es",
+        spanishVoicesCount = 0,
+        spanishVoiceMissing = false,
+        kokoroEnabled = false,
+        kokoroRemoteReady = false,
+        kokoroVoiceId = "",
+        kokoroIsSpanishVoice = false,
+        kokoroCooldownSec = 0L,
+        kokoroLastLatencyMs = 0L,
+        mediaSilenced = false,
+        statusSummary = "Sin referencia a motor de voz"
+    )
+
     private suspend fun handleDeviceStatus(actor: String, modelUsed: String): ToolExecutionResult {
         val snap = shizuku.refreshState()
         val brightness = runCatching { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) }.getOrDefault(-1)
@@ -618,7 +721,9 @@ class ToolBus(
         val musicVol = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         val musicMax = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val musicPct = (musicVol * 100) / musicMax
-        val payload = JSONObject()
+        val env = environmentEngine
+        val voiceDiag = voiceEngine?.getDiagnostics() ?: defaultVoiceDiagnostics()
+        val json = JSONObject()
             .put("android_sdk", Build.VERSION.SDK_INT)
             .put("device_model", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("shizuku_status", snap.status.name)
@@ -626,9 +731,29 @@ class ToolBus(
             .put("shizuku_detail", snap.detail)
             .put("brightness_raw", brightness)
             .put("media_volume_pct", musicPct)
-            .toString()
+            .put("voice_backend", voiceDiag.activeBackend)
+            .put("voice_locale", voiceDiag.activeLocaleTag)
+            .put("spanish_voices", voiceDiag.spanishVoicesCount)
+        val summary = if (env != null) {
+            val consents = repository.getAcceptedConsentIds()
+            val report = env.collect(
+                shizukuSnapshot = snap,
+                voiceDiagnostics = voiceDiag,
+                openRouterPool = openRouterPoolProvider(),
+                consentedCount = consents.size,
+                activeToolsCount = getActiveToolNames(consents, snap.isConnected).size,
+                forceRefresh = false
+            )
+            json.put("ram_free_mb", report.ramFreeMb)
+                .put("battery_pct", report.batteryPct)
+                .put("network", report.networkLabel)
+                .put("ubuntu_files", report.ubuntuFilesCount)
+            env.toSpokenSummary(report)
+        } else {
+            "Dispositivo ${Build.MODEL}, volumen multimedia $musicPct%, Shizuku: ${snap.detail}."
+        }
         repository.appendAudit(actor, "device_status", "{}", modelUsed, "STANDARD_API", "OK", snap.status.name)
-        return ToolExecutionResult.Completed("Dispositivo ${Build.MODEL}, volumen multimedia $musicPct%, Shizuku: ${snap.detail}.", payload, "STANDARD_API")
+        return ToolExecutionResult.Completed(summary, json.toString(), "STANDARD_API")
     }
 
     private suspend fun handleSetVolume(args: JSONObject, actor: String, modelUsed: String): ToolExecutionResult {

@@ -79,7 +79,8 @@ object PersonaContract {
         deviceModel: String,
         androidSdk: Int,
         mood: CapitainMood = CapitainMood.NEUTRAL,
-        interactionMode: InteractionMode = InteractionMode.CHAT
+        interactionMode: InteractionMode = InteractionMode.CHAT,
+        environmentContext: String = ""
     ): String {
         val nowFormat = SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale.forLanguageTag("es-419"))
         val timestamp = nowFormat.format(Date())
@@ -107,6 +108,9 @@ object PersonaContract {
         sb.append("- Consentimientos activos: ").append(enabledCategories).append('\n')
         sb.append("- Sin consentimiento: ").append(pendingCategories).append('\n')
         sb.append("- Herramientas disponibles ahora: ").append(activeToolNames.joinToString(", "))
+        if (environmentContext.isNotBlank()) {
+            sb.append("\n\nReporte de entorno en vivo:\n").append(environmentContext.trim())
+        }
 
         if (facts.isNotEmpty()) {
             sb.append("\n\nMemoria del usuario:\n")

@@ -11,6 +11,7 @@ import com.example.security.SecureTokenStore
 import com.example.shizuku.ShizukuGateway
 import com.example.shell.WorkspaceShellEngine
 import com.example.system.DeviceSensorsEngine
+import com.example.system.EnvironmentReportEngine
 import com.example.system.MediaControlEngine
 import com.example.system.WeatherEngine
 import com.example.tools.DeviceToolHandlers
@@ -48,6 +49,8 @@ class CapitainApp : Application() {
         private set
     lateinit var deviceToolHandlers: DeviceToolHandlers
         private set
+    lateinit var environmentEngine: EnvironmentReportEngine
+        private set
     lateinit var toolBus: ToolBus
         private set
     lateinit var voiceEngine: VoiceEngine
@@ -77,15 +80,6 @@ class CapitainApp : Application() {
             media = mediaEngine,
             tokenStore = tokenStore
         )
-        toolBus = ToolBus(
-            context = this,
-            shizuku = shizukuGateway,
-            shell = shellEngine,
-            scraper = scraperEngine,
-            repository = repository,
-            deviceHandlers = deviceToolHandlers,
-            undoManager = undoManager
-        )
         voiceEngine = VoiceEngine(this)
         voiceEngine.applyPreferences(
             voiceName = tokenStore.getSelectedVoiceName(),
@@ -99,6 +93,19 @@ class CapitainApp : Application() {
                 voiceId = tokenStore.getKokoroVoiceId(),
                 apiKey = tokenStore.getKokoroApiKey()
             )
+        )
+        environmentEngine = EnvironmentReportEngine(this, shellEngine)
+        toolBus = ToolBus(
+            context = this,
+            shizuku = shizukuGateway,
+            shell = shellEngine,
+            scraper = scraperEngine,
+            repository = repository,
+            deviceHandlers = deviceToolHandlers,
+            undoManager = undoManager,
+            environmentEngine = environmentEngine,
+            voiceEngine = voiceEngine,
+            openRouterPoolProvider = { openRouterClient.getPoolSnapshot() }
         )
         appScope.launch {
             repository.seedDefaultRoutinesIfEmpty()

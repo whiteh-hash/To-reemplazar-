@@ -128,6 +128,10 @@ fun SystemHubScreen(
     kokoroStatus: String = "",
     onSaveKokoroApiKey: (String) -> Unit = {},
     onTestKokoro: () -> Unit = {},
+    spanishVoiceMissing: Boolean = false,
+    onTestLocalSpanishVoice: () -> Unit = {},
+    onInstallSpanishVoices: () -> Unit = {},
+    onRunEnvironmentReport: () -> Unit = {},
     openRouterPool: OpenRouterPoolSnapshot = OpenRouterPoolSnapshot(),
     jarvTelemetry: OpenJarvisTelemetrySnapshot = OpenJarvisTelemetrySnapshot(),
     onRefreshFreeModels: () -> Unit = {},
@@ -296,32 +300,81 @@ fun SystemHubScreen(
                                 }
                             }
 
-                            Row(
+                            LazyRow(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        onUpdateSettings(
-                                            settings.copy(
-                                                kokoroEndpoint = kokoroEndpointDraft.trim(),
-                                                kokoroModel = kokoroModelDraft.trim()
+                                item {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onUpdateSettings(
+                                                settings.copy(
+                                                    kokoroEndpoint = kokoroEndpointDraft.trim(),
+                                                    kokoroModel = kokoroModelDraft.trim()
+                                                )
                                             )
+                                            onTestKokoro()
+                                        },
+                                        modifier = Modifier.height(48.dp).testTag("kokoro_test_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
                                         )
-                                        onTestKokoro()
-                                    },
-                                    modifier = Modifier.height(48.dp).testTag("kokoro_test_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Probar voz Kokoro", maxLines = 1)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Probar Kokoro", maxLines = 1)
+                                    }
                                 }
+                                item {
+                                    OutlinedButton(
+                                        onClick = onTestLocalSpanishVoice,
+                                        modifier = Modifier.height(48.dp).testTag("local_es_voice_test_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.GraphicEq,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Probar voz ES", maxLines = 1)
+                                    }
+                                }
+                                item {
+                                    if (spanishVoiceMissing) {
+                                        Button(
+                                            onClick = onInstallSpanishVoices,
+                                            modifier = Modifier.height(48.dp).testTag("install_es_voice_button")
+                                        ) {
+                                            Text("Instalar voces ES", maxLines = 1)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = onInstallSpanishVoices,
+                                            modifier = Modifier.height(48.dp).testTag("install_es_voice_button")
+                                        ) {
+                                            Text("Voces Android", maxLines = 1)
+                                        }
+                                    }
+                                }
+                                item {
+                                    OutlinedButton(
+                                        onClick = onRunEnvironmentReport,
+                                        modifier = Modifier.height(48.dp).testTag("env_report_button")
+                                    ) {
+                                        Text("Reporte entorno", maxLines = 1)
+                                    }
+                                }
+                            }
+
+                            if (spanishVoiceMissing) {
+                                Text(
+                                    text = "Aviso: Android reportó que falta un paquete de voz española local. Pulsa 'Instalar voces ES' o configura Kokoro HTTPS.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AmberAttention
+                                )
                             }
 
                             if (kokoroStatus.isNotBlank()) {

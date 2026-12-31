@@ -39,6 +39,8 @@ sealed interface DeterministicMatch {
         val asReport: Boolean = true
     ) : DeterministicMatch
     data object MorningBriefRequest : DeterministicMatch
+    data object EnvironmentReportRequest : DeterministicMatch
+    data object VoiceTestRequest : DeterministicMatch
     data class DeepResearchRequest(val query: String) : DeterministicMatch
 }
 
@@ -118,6 +120,22 @@ object DeterministicRouter {
         }
         if (text.contains("briefing matutino") || text.contains("morning brief") || text.contains("resumen del día") || text.contains("resumen del dia") || text.contains("resumen matutino")) {
             return DeterministicMatch.MorningBriefRequest
+        }
+        if (text.contains("reporte de entorno") || text.contains("informe de entorno") ||
+            text.contains("estado del entorno") || text.contains("diagnóstico del entorno") ||
+            text.contains("diagnostico del entorno") || text.contains("estado del sistema") ||
+            text.contains("qué herramientas tienes") || text.contains("que herramientas tienes") ||
+            text.contains("diagnóstico completo") || text.contains("diagnostico completo")
+        ) {
+            return DeterministicMatch.EnvironmentReportRequest
+        }
+        if (text.contains("prueba tu voz") || text.contains("prueba la voz") ||
+            text.contains("probar voz") || text.contains("qué voz estás usando") ||
+            text.contains("que voz estas usando") || text.contains("estado de la voz") ||
+            text.contains("estado de voz") || text.contains("diagnóstico de voz") ||
+            text.contains("diagnostico de voz")
+        ) {
+            return DeterministicMatch.VoiceTestRequest
         }
         if (text.startsWith("investiga a fondo") || text.startsWith("investigación profunda") || text.startsWith("investigacion profunda") || text.startsWith("deep research")) {
             val cleanQ = original.replace(Regex("""^(?:investiga\s+a\s+fondo|investigaci[oó]n\s+profunda|deep\s+research)[:\s]*""", RegexOption.IGNORE_CASE), "").trim()

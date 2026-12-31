@@ -7,7 +7,7 @@ data class ProsodyBeat(
     val spokenText: String,
     val rateMultiplier: Float = 1.0f,
     val pitchMultiplier: Float = 1.0f,
-    val pauseAfterMs: Long = 180L,
+    val pauseAfterMs: Long = 120L,
     val emotionTag: String = "CALM"
 )
 
@@ -22,8 +22,6 @@ object SpeechProsodyEngine {
     private val slashDateSafeRegex = Regex("""(?<!\d)/(?!\d)""")
     private val repeatedPunctRegex = Regex("""([.!?¿¡,;:])\1+""")
     private val brandRegex = Regex("""\bC\.?A\.?P\.?I\.?T\.?A\.?I\.?N\.?\b""", RegexOption.IGNORE_CASE)
-    private val vocativeStartRegex = Regex("""^(jefe|mi jefe|señor|capitán)[,:\s]+(.+)$""", RegexOption.IGNORE_CASE)
-    private val vocativeEndRegex = Regex("""^(.+?)[,\s]+(jefe|mi jefe)[.!]*$""", RegexOption.IGNORE_CASE)
 
     private val alertWords = listOf(
         "error", "falló", "fallo", "bloqueado", "peligro", "cuidado",
@@ -42,61 +40,39 @@ object SpeechProsodyEngine {
         val displayClean = cleanForDisplay(raw)
         if (displayClean.isBlank()) return emptyList()
 
+        // Group into smooth, natural beats (up to ~220 chars) so TTS & Kokoro sound fluid without choppy splits.
         val rawSentences = splitIntoNaturalClauses(displayClean)
+        val merged = mergeShortClauses(rawSentences, maxChars = 220)
         val beats = mutableListOf<ProsodyBeat>()
-        for (sentence in rawSentences) {
-            val trimmed = sentence.trim()
+        for (chunk in merged) {
+            val trimmed = chunk.trim()
             if (trimmed.isBlank()) continue
             val spoken = normalizeForNaturalSpeech(trimmed)
             if (spoken.isBlank()) continue
-
-            val startVoc = vocativeStartRegex.find(trimmed)
-            if (startVoc != null && trimmed.length > 28) {
-                val voc = startVoc.groupValues[1].replaceFirstChar { it.titlecase(Locale.ROOT) }
-                val rest = startVoc.groupValues[2].trim()
-                val restSpoken = normalizeForNaturalSpeech(rest)
-                if (restSpoken.isNotBlank()) {
-                    beats.add(
-                        ProsodyBeat(
-                            displayText = trimmed,
-                            spokenText = "$voc.",
-                            rateMultiplier = 0.94f,
-                            pitchMultiplier = 0.985f,
-                            pauseAfterMs = 150L,
-                            emotionTag = "WARM"
-                        )
-                    )
-                    beats.add(classifyBeat(trimmed, restSpoken))
-                    continue
-                }
-            }
-
-            val endVoc = vocativeEndRegex.find(trimmed)
-            if (endVoc != null && trimmed.length > 28) {
-                val body = endVoc.groupValues[1].trim()
-                val voc = endVoc.groupValues[2].trim().lowercase(Locale.ROOT)
-                val bodySpoken = normalizeForNaturalSpeech(body)
-                if (bodySpoken.isNotBlank()) {
-                    val bodyBeat = classifyBeat(trimmed, bodySpoken).copy(pauseAfterMs = 110L)
-                    beats.add(bodyBeat)
-                    val endPunct = if (trimmed.endsWith("?")) "?" else if (trimmed.endsWith("!")) "!" else "."
-                    beats.add(
-                        ProsodyBeat(
-                            displayText = trimmed,
-                            spokenText = "$voc$endPunct",
-                            rateMultiplier = 0.95f,
-                            pitchMultiplier = if (endPunct == "?") 1.045f else 0.98f,
-                            pauseAfterMs = 240L,
-                            emotionTag = "WARM"
-                        )
-                    )
-                    continue
-                }
-            }
-
             beats.add(classifyBeat(trimmed, spoken))
         }
         return beats
+    }
+
+    private fun mergeShortClauses(clauses: List<String>, maxChars: Int): List<String> {
+        if (clauses.size <= 1) return clauses
+        val out = mutableListOf<String>()
+        val buffer = StringBuilder()
+        for (clause in clauses) {
+            val c = clause.trim()
+            if (c.isEmpty()) continue
+            if (buffer.isEmpty()) {
+                buffer.append(c)
+            } else if (buffer.length + 1 + c.length <= maxChars && (buffer.length < 75 || c.length < 55)) {
+                buffer.append(' ').append(c)
+            } else {
+                out.add(buffer.toString())
+                buffer.clear()
+                buffer.append(c)
+            }
+        }
+        if (buffer.isNotEmpty()) out.add(buffer.toString())
+        return out
     }
 
     fun cleanForDisplay(raw: String): String {
@@ -129,6 +105,8 @@ object SpeechProsodyEngine {
             .replace(Regex("""\bRAM\b"""), "memoria RAM")
             .replace(Regex("""\bAPI\b"""), "interfaz")
             .replace(Regex("""\bURL\b"""), "enlace")
+            .replace(Regex("""\bTTS\b"""), "síntesis de voz")
+            .replace(Regex("""\bSTT\b"""), "reconocimiento de voz")
             .replace(Regex("""\bms\b"""), "milisegundos")
             .replace(mdSymbolsRegex, "")
             .replace(bracketNoiseRegex, " ")
@@ -153,33 +131,33 @@ object SpeechProsodyEngine {
             hasAlert -> ProsodyBeat(
                 displayText = displayText,
                 spokenText = spokenText,
-                rateMultiplier = 0.93f,
-                pitchMultiplier = 0.95f,
-                pauseAfterMs = 280L,
+                rateMultiplier = 0.96f,
+                pitchMultiplier = 0.96f,
+                pauseAfterMs = 170L,
                 emotionTag = "CONCERNED"
             )
             isQuestion -> ProsodyBeat(
                 displayText = displayText,
                 spokenText = spokenText,
-                rateMultiplier = 0.97f,
-                pitchMultiplier = 1.055f,
-                pauseAfterMs = 300L,
+                rateMultiplier = 0.99f,
+                pitchMultiplier = 1.045f,
+                pauseAfterMs = 180L,
                 emotionTag = "CURIOUS"
             )
             hasWitty -> ProsodyBeat(
                 displayText = displayText,
                 spokenText = spokenText,
                 rateMultiplier = 1.03f,
-                pitchMultiplier = 1.03f,
-                pauseAfterMs = 210L,
+                pitchMultiplier = 1.025f,
+                pauseAfterMs = 120L,
                 emotionTag = "WITTY"
             )
             isExclamation || hasProud -> ProsodyBeat(
                 displayText = displayText,
                 spokenText = spokenText,
-                rateMultiplier = 1.03f,
-                pitchMultiplier = 1.04f,
-                pauseAfterMs = 230L,
+                rateMultiplier = 1.02f,
+                pitchMultiplier = 1.03f,
+                pauseAfterMs = 130L,
                 emotionTag = "PROUD"
             )
             else -> ProsodyBeat(
@@ -187,7 +165,7 @@ object SpeechProsodyEngine {
                 spokenText = spokenText,
                 rateMultiplier = 1.0f,
                 pitchMultiplier = 1.0f,
-                pauseAfterMs = 210L,
+                pauseAfterMs = 120L,
                 emotionTag = "CALM"
             )
         }
@@ -198,14 +176,14 @@ object SpeechProsodyEngine {
         val paragraphs = clean.split(Regex("""\n+""")).map { it.trim() }.filter { it.isNotBlank() }
         for (paragraph in paragraphs) {
             val sentences = paragraph
-                .split(Regex("""(?<=[.!?:;])\s+"""))
+                .split(Regex("""(?<=[.!?])\s+"""))
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
             for (sentence in sentences) {
-                if (sentence.length <= 150) {
+                if (sentence.length <= 230) {
                     out.add(sentence)
                 } else {
-                    chunkLongClause(sentence, 135, out)
+                    chunkLongClause(sentence, 210, out)
                 }
             }
         }
@@ -215,9 +193,10 @@ object SpeechProsodyEngine {
     private fun chunkLongClause(sentence: String, maxChars: Int, out: MutableList<String>) {
         var remaining = sentence
         while (remaining.length > maxChars) {
-            val commaSplit = remaining.lastIndexOf(',', maxChars).takeIf { it > 35 }
-            val spaceSplit = remaining.lastIndexOf(' ', maxChars).takeIf { it > 35 }
-            val splitAt = commaSplit?.plus(1) ?: spaceSplit ?: maxChars
+            val semiSplit = remaining.lastIndexOf(';', maxChars).takeIf { it > 60 }
+            val commaSplit = remaining.lastIndexOf(',', maxChars).takeIf { it > 60 }
+            val spaceSplit = remaining.lastIndexOf(' ', maxChars).takeIf { it > 45 }
+            val splitAt = semiSplit?.plus(1) ?: commaSplit?.plus(1) ?: spaceSplit ?: maxChars
             out.add(remaining.substring(0, splitAt).trim())
             remaining = remaining.substring(splitAt).trim()
         }

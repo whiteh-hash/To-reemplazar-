@@ -12,6 +12,7 @@ object ToolSchemas {
             "web_search",
             "web_extract",
             "device_status",
+            "environment_report",
             "set_volume",
             "list_installed_apps",
             "open_in_app_window",
@@ -293,8 +294,17 @@ object ToolSchemas {
         array.put(
             toolSchema(
                 name = "device_status",
-                description = "Consulta estado local del dispositivo, brillo actual, volumen multimedia y estado del enlace Shizuku.",
+                description = "Consulta estado local del dispositivo, batería, RAM, red, brillo, volumen, voz española y enlace Shizuku.",
                 properties = JSONObject(),
+                required = emptyList()
+            )
+        )
+        array.put(
+            toolSchema(
+                name = "environment_report",
+                description = "Genera un reporte completo e instantáneo del entorno (hardware, RAM, almacenamiento, batería, red, motor de voz español/Kokoro, Ubuntu 24.04, /mnt/storage, Shizuku, pool gratuito de OpenRouter y últimas herramientas).",
+                properties = JSONObject()
+                    .put("force_refresh", propBool("true para ignorar la caché breve de 4s")),
                 required = emptyList()
             )
         )
