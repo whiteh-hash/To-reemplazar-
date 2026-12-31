@@ -114,6 +114,7 @@ import com.example.ui.screens.PrivilegesConsentScreen
 import com.example.ui.screens.SystemHubScreen
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.state.PresenceMode
+import com.example.ui.theater.CinematicExecutionWindow
 import com.example.ui.windows.InAppWindowOverlay
 import com.example.ui.theme.AmberAttention
 import com.example.ui.theme.CapitainTheme
@@ -780,6 +781,19 @@ private fun CapitainRoot(
                 onSaveBookmark = { title, url, kind -> viewModel.saveBookmark(title, url, kind) },
                 onAddToQueue = { title, url -> viewModel.addToMediaQueue(title, url) },
                 onMediaPlaybackStarted = { viewModel.onMediaPlaybackStarted() }
+            )
+        }
+
+        uiState.agentExecutionWindow?.let { execState ->
+            CinematicExecutionWindow(
+                state = execState,
+                onAuthorize = { viewModel.authorizePendingExecution("UI") },
+                onDeny = { viewModel.denyPendingExecution("UI") },
+                onDismiss = { viewModel.dismissAgentExecutionWindow() },
+                onOpenTerminal = {
+                    viewModel.dismissAgentExecutionWindow()
+                    viewModel.navigate(AppDestination.TERMINAL)
+                }
             )
         }
 

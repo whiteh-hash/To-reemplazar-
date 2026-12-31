@@ -23,6 +23,13 @@ sealed interface DeterministicMatch {
         val kind: String,
         val autoPlay: Boolean = false
     ) : DeterministicMatch
+    data class AgentUbuntuCreateScript(
+        val prompt: String,
+        val scriptNameHint: String = ""
+    ) : DeterministicMatch
+    data class AgentUbuntuRunCommand(
+        val command: String
+    ) : DeterministicMatch
 }
 
 object DeterministicRouter {
@@ -38,7 +45,15 @@ object DeterministicRouter {
     private val remindInRegex = Regex("""(?:recu[eé]rdame)\s+(.+?)\s+en\s+(\d{1,3})\s*(?:min|minutos?)""", RegexOption.IGNORE_CASE)
     private val noteRegex = Regex("""^(?:anota|apunta|guarda\s+nota)[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
     private val typeSmartRegex = Regex("""^(?:escribe|teclea|redacta\s+y\s+escribe)[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
-    private val shellCmdRegex = Regex("""^(?:ejecuta\s+en\s+(?:la\s+)?(?:consola|terminal|shell)|shell|comando)[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
+    private val shellCmdRegex = Regex("""^(?:ejecuta\s+en\s+(?:la\s+)?(?:consola|terminal|shell|ubuntu)|corre\s+en\s+(?:la\s+)?(?:consola|terminal|shell|ubuntu)|ubuntu\s+ejecuta|ejecuta\s+comando|corre\s+(?:el\s+)?comando|shell|comando)[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
+    private val createScriptRegex = Regex(
+        """^(?:crea(?:me)?|haz(?:me)?|escribe|genera(?:me)?|programa(?:me)?|construye(?:me)?)\s+(?:un|una|el|la)\s+(?:script|programa|archivo\s+sh|automatizaci[oó]n|herramienta\s+en\s+ubuntu|herramienta\s+en\s+bash)(?:\s+(?:en\s+)?(?:ubuntu|bash|shell|sh))?\s*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val storageSearchRegex = Regex(
+        """^(?:busca|encuentra|lista|muestra)\s+(?:archivos?|carpetas?|todo)?\s*(?:en\s+(?:mi\s+|el\s+)?(?:almacenamiento|storage|carpeta|ubuntu))[:\s]*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
     private val playbookRunRegex = Regex("""^(?:ejecuta|corre|inicia)\s+(?:el\s+)?playbook[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
     private val weatherCityRegex = Regex("""(?:clima|tiempo)\s+(?:en|de)\s+([a-zA-ZáéíóúÁÉÍÓÚñÑ ]{2,40})""", RegexOption.IGNORE_CASE)
 
@@ -192,10 +207,24 @@ object DeterministicRouter {
             val name = m.groupValues[1].trim()
             if (name.isNotBlank()) return DeterministicMatch.PlaybookTrigger(name)
         }
+        createScriptRegex.find(original)?.let { m ->
+            val rest = m.groupValues[1].trim()
+            val nameHint = Regex("""(?:llamado|llamada|nombre)\s+([a-zA-Z0-9_-]{2,28})""", RegexOption.IGNORE_CASE)
+                .find(rest)?.groupValues?.getOrNull(1).orEmpty()
+            return DeterministicMatch.AgentUbuntuCreateScript(
+                prompt = original,
+                scriptNameHint = nameHint
+            )
+        }
+        storageSearchRegex.find(original)?.let { m ->
+            val term = m.groupValues[1].trim().trim('"', '\'', '.', '!')
+            val cmd = if (term.isBlank()) "ls -la" else "find . $term"
+            return DeterministicMatch.AgentUbuntuRunCommand(cmd)
+        }
         shellCmdRegex.find(original)?.let { m ->
             val cmd = m.groupValues[1].trim()
             if (cmd.isNotBlank()) {
-                return DeterministicMatch.ToolRequest("shell_exec", JSONObject().put("command", cmd).toString())
+                return DeterministicMatch.AgentUbuntuRunCommand(cmd)
             }
         }
         typeSmartRegex.find(original)?.let { m ->

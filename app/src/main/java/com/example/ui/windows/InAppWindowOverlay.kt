@@ -162,8 +162,9 @@ private val responsiveFitJs = """
                 st.id = 'capitain-fit-style';
                 st.innerHTML = [
                     'html, body { max-width: 100vw !important; overflow-x: hidden !important; margin: 0 !important; background: #04060A !important; }',
-                    'video { object-fit: contain !important; background: #000 !important; }',
-                    'ytm-pivot-bar-renderer, .open-app-button, ytm-mealbar-promo-renderer, .mobile-topbar-banner { display: none !important; }'
+                    'video { object-fit: contain !important; background: #000 !important; width: 100% !important; }',
+                    '#player-container-id, .player-container, ytm-player-control-overlay { width: 100% !important; max-width: 100vw !important; }',
+                    'ytm-pivot-bar-renderer, .open-app-button, ytm-mealbar-promo-renderer, .mobile-topbar-banner, ytm-upsell-dialog-renderer { display: none !important; }'
                 ].join(' ');
                 if (document.head) document.head.appendChild(st);
             }
@@ -264,8 +265,43 @@ private fun buildAutoPlayJs(url: String): String? {
                     if (window.__capAutoPlayedUrl === location.href || window.__capUserInteracted) return;
                     if (window.__capPlayTimer) clearInterval(window.__capPlayTimer);
                     var tries = 0;
+                    var rejects = 0;
                     var attempting = false;
-                    var fallbackClicked = false;
+                    var usedMutedKick = false;
+                    var dismissOverlays = function() {
+                        var selectors = [
+                            'button[aria-label*="Aceptar" i]',
+                            'button[aria-label*="Accept" i]',
+                            'button[aria-label*="Rechazar todo" i]',
+                            'button[aria-label*="Reject all" i]',
+                            'ytm-mealbar-promo-renderer .yt-spec-button-shape-next--text',
+                            'button[aria-label*="No gracias" i]'
+                        ];
+                        for (var i = 0; i < selectors.length; i++) {
+                            var el = document.querySelector(selectors[i]);
+                            if (el && el.offsetParent !== null) {
+                                try { el.click(); } catch (e) {}
+                            }
+                        }
+                    };
+                    var clickPlayButtons = function() {
+                        var btns = [
+                            '.ytp-large-play-button',
+                            '.ytm-play-button',
+                            'button[aria-label*="Reproducir" i]',
+                            'button[aria-label*="Play video" i]',
+                            'button[aria-label="Play" i]',
+                            '.player-control-play-pause-icon'
+                        ];
+                        for (var j = 0; j < btns.length; j++) {
+                            var b = document.querySelector(btns[j]);
+                            if (b) {
+                                try { b.click(); } catch (e) {}
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
                     window.__capPlayTimer = setInterval(function() {
                         try {
                             if (window.__capUserInteracted || window.__capAutoPlayedUrl === location.href) {
@@ -274,45 +310,65 @@ private fun buildAutoPlayJs(url: String): String? {
                                 return;
                             }
                             tries++;
+                            dismissOverlays();
                             var v = document.querySelector('video');
                             if (v) {
-                                if (!v.paused && v.currentTime > 0.1) {
+                                if (!v.paused && v.currentTime > 0.15) {
+                                    if (usedMutedKick && v.muted) {
+                                        try { v.muted = false; } catch (e) {}
+                                    }
                                     window.__capAutoPlayedUrl = location.href;
+                                    if (window.CapitainAudioBridge && window.CapitainAudioBridge.onMediaPlaying) {
+                                        window.CapitainAudioBridge.onMediaPlaying();
+                                    }
                                     clearInterval(window.__capPlayTimer);
                                     window.__capPlayTimer = null;
                                     return;
                                 }
                                 if (v.readyState >= 1 && !attempting) {
                                     attempting = true;
-                                    v.muted = false;
+                                    v.playsInline = true;
+                                    if (rejects >= 2 && !usedMutedKick) {
+                                        usedMutedKick = true;
+                                        v.muted = true;
+                                    } else if (!usedMutedKick) {
+                                        v.muted = false;
+                                    }
                                     var p = v.play();
                                     if (p && typeof p.then === 'function') {
                                         p.then(function() {
-                                            window.__capAutoPlayedUrl = location.href;
-                                            clearInterval(window.__capPlayTimer);
-                                            window.__capPlayTimer = null;
+                                            attempting = false;
+                                            if (usedMutedKick) {
+                                                try { v.muted = false; } catch (e) {}
+                                            }
+                                            if (!v.paused) {
+                                                window.__capAutoPlayedUrl = location.href;
+                                                if (window.CapitainAudioBridge && window.CapitainAudioBridge.onMediaPlaying) {
+                                                    window.CapitainAudioBridge.onMediaPlaying();
+                                                }
+                                                clearInterval(window.__capPlayTimer);
+                                                window.__capPlayTimer = null;
+                                            }
                                         }).catch(function() {
                                             attempting = false;
-                                            if (!fallbackClicked && !window.__capUserInteracted) {
-                                                fallbackClicked = true;
-                                                var btn = document.querySelector('.ytp-large-play-button, .ytm-play-button');
-                                                if (btn) btn.click();
-                                                window.__capAutoPlayedUrl = location.href;
-                                            }
-                                            clearInterval(window.__capPlayTimer);
-                                            window.__capPlayTimer = null;
+                                            rejects++;
+                                            clickPlayButtons();
                                         });
                                     } else {
                                         attempting = false;
                                     }
+                                } else if (v.readyState === 0) {
+                                    clickPlayButtons();
                                 }
+                            } else {
+                                clickPlayButtons();
                             }
-                            if (tries > 22) {
+                            if (tries > 24) {
                                 clearInterval(window.__capPlayTimer);
                                 window.__capPlayTimer = null;
                             }
-                        } catch (e) { clearInterval(window.__capPlayTimer); }
-                    }, 520);
+                        } catch (e) {}
+                    }, 480);
                 } catch (e) {}
             })();
         """.trimIndent()
@@ -672,24 +728,39 @@ private fun FloatingDesktopWindow(
     onOpenExternal: () -> Unit
 ) {
     val density = LocalDensity.current
-    var liveX by remember(window.id, window.xDp) { mutableFloatStateOf(window.xDp) }
-    var liveY by remember(window.id, window.yDp) { mutableFloatStateOf(window.yDp) }
-    var liveW by remember(window.id, window.widthDp) { mutableFloatStateOf(window.widthDp) }
-    var liveH by remember(window.id, window.heightDp) { mutableFloatStateOf(window.heightDp) }
+    val minW = 240f
+    val minH = 200f
+    val maxW = (containerWidthDp - 12f).coerceAtLeast(minW)
+    val maxH = (containerHeightDp - 78f).coerceAtLeast(minH)
+
+    val autoW = when (window.kind) {
+        InAppWindowKind.YOUTUBE -> (containerWidthDp - 12f).coerceIn(minW, maxW)
+        InAppWindowKind.APP -> (containerWidthDp - 16f).coerceIn(minW, maxW)
+        InAppWindowKind.WEB -> (containerWidthDp - 18f).coerceIn(minW, maxW)
+    }
+    val autoH = when (window.kind) {
+        InAppWindowKind.YOUTUBE -> (containerHeightDp * 0.66f).coerceIn(380f.coerceAtMost(maxH), maxH)
+        InAppWindowKind.APP -> (containerHeightDp * 0.70f).coerceIn(400f.coerceAtMost(maxH), maxH)
+        InAppWindowKind.WEB -> (containerHeightDp * 0.68f).coerceIn(380f.coerceAtMost(maxH), maxH)
+    }
+    val resolvedInitialW = if (window.widthDp > 0f) window.widthDp else autoW
+    val resolvedInitialH = if (window.heightDp > 0f) window.heightDp else autoH
+    val resolvedInitialX = if (window.widthDp > 0f) window.xDp else ((containerWidthDp - resolvedInitialW) / 2f).coerceAtLeast(6f)
+    val resolvedInitialY = if (window.heightDp > 0f) window.yDp else 54f
+
+    var liveX by remember(window.id, window.xDp, window.widthDp) { mutableFloatStateOf(resolvedInitialX) }
+    var liveY by remember(window.id, window.yDp, window.heightDp) { mutableFloatStateOf(resolvedInitialY) }
+    var liveW by remember(window.id, window.widthDp) { mutableFloatStateOf(resolvedInitialW) }
+    var liveH by remember(window.id, window.heightDp) { mutableFloatStateOf(resolvedInitialH) }
     var showAddressBar by remember(window.id) { mutableStateOf(false) }
     var addressDraft by remember(window.id, window.url) { mutableStateOf(window.url) }
     var resizeTrigger by remember(window.id) { mutableIntStateOf(0) }
     var isResizing by remember(window.id) { mutableStateOf(false) }
 
-    val minW = 210f
-    val minH = 160f
-    val maxW = (containerWidthDp - 12f).coerceAtLeast(minW)
-    val maxH = (containerHeightDp - 78f).coerceAtLeast(minH)
-
-    val effW = if (window.isMaximized) (containerWidthDp - 16f).coerceAtLeast(minW) else liveW.coerceIn(minW, maxW)
-    val effH = if (window.isMaximized) (containerHeightDp - 92f).coerceAtLeast(minH) else liveH.coerceIn(minH, maxH)
-    val effX = if (window.isMaximized) 8f else liveX.coerceIn(6f, (containerWidthDp - effW - 6f).coerceAtLeast(6f))
-    val effY = if (window.isMaximized) 12f else liveY.coerceIn(8f, (containerHeightDp - effH - 68f).coerceAtLeast(8f))
+    val effW = if (window.isMaximized) (containerWidthDp - 12f).coerceAtLeast(minW) else liveW.coerceIn(minW, maxW)
+    val effH = if (window.isMaximized) (containerHeightDp - 86f).coerceAtLeast(minH) else liveH.coerceIn(minH, maxH)
+    val effX = if (window.isMaximized) 6f else liveX.coerceIn(6f, (containerWidthDp - effW - 6f).coerceAtLeast(6f))
+    val effY = if (window.isMaximized) 10f else liveY.coerceIn(8f, (containerHeightDp - effH - 68f).coerceAtLeast(8f))
 
     val xPx = with(density) { effX.dp.toPx() }
     val yPx = with(density) { effY.dp.toPx() }
@@ -1234,6 +1305,9 @@ private fun createConfiguredWebView(
                     runCatching {
                         view?.evaluateJavascript(responsiveFitJs, null)
                         view?.evaluateJavascript(mediaWatchJs, null)
+                        if (shouldAutoPlay() && url != null) {
+                            buildAutoPlayJs(url)?.let { js -> view?.evaluateJavascript(js, null) }
+                        }
                     }
                 }
 

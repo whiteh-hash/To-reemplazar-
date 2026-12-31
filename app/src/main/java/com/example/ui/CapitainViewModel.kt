@@ -34,10 +34,14 @@ import com.example.data.UndoAction
 import com.example.scraper.YouTubeResolver
 import com.example.shell.PlaybookStep
 import com.example.shell.PlaybookSummary
+import com.example.shell.ShellCommandTier
 import com.example.shell.ShellEnvironmentSnapshot
+import com.example.shell.ShellPolicyGuard
 import com.example.shell.TerminalEntry
 import com.example.shell.WorkspaceFileItem
 import com.example.shizuku.ShizukuSnapshot
+import java.text.Normalizer
+import java.util.Locale
 import com.example.system.CalendarContactsEngine
 import com.example.system.CalendarEventItem
 import com.example.system.CapitainNotificationService
@@ -65,6 +69,9 @@ import com.example.ui.state.ReportModeSelector
 import com.example.ui.state.ReportPanel
 import com.example.ui.state.ReportPanelKind
 import com.example.ui.state.ReportSession
+import com.example.ui.theater.AgentExecStatus
+import com.example.ui.theater.AgentExecutionWindowState
+import com.example.ui.theater.ExecutionLayerStep
 import com.example.ui.theme.VoiceFontPreset
 import com.example.ui.windows.FloatingWindowState
 import com.example.ui.windows.InAppUrlResolver
@@ -113,6 +120,7 @@ data class CapitainUiState(
     val lowBatteryDisabled: Boolean = false,
     val activeReport: ReportSession? = null,
     val pendingConfirmation: PendingConfirmation? = null,
+    val agentExecutionWindow: AgentExecutionWindowState? = null,
     val exportedAuditJson: String? = null,
     val exportedBackupPayload: String? = null,
     val diagnosticJson: String? = null,
@@ -227,6 +235,9 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     private var stopwatchJob: Job? = null
     private var researchTelemetry = ResearchTelemetry()
     private var windowZCounter = 1
+    private var pendingAgentCommand: String? = null
+    private var pendingAgentScriptPath: String? = null
+    private var pendingAgentActor: String = "UI"
     var onExternalVoiceTrigger: (() -> Unit)? = null
 
     init {
@@ -498,6 +509,35 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         val input = rawInput.trim()
         if (input.isEmpty()) return
 
+        // Voice/text authorization intercept ("acceso autorizado" / "acceso denegado")
+        val hasPendingAgent = _uiState.value.agentExecutionWindow?.status == AgentExecStatus.AWAITING_AUTH
+        val hasPendingConfirm = _uiState.value.pendingConfirmation != null
+        if (hasPendingAgent || hasPendingConfirm) {
+            val authDecision = parseVoiceAuthDecision(input)
+            if (authDecision != null) {
+                activeJob?.cancel()
+                cancelProgressNarration()
+                voice.stopSpeaking()
+                voice.clearMediaSilence()
+                if (authDecision) {
+                    if (hasPendingAgent) {
+                        authorizePendingExecution(actor)
+                    } else {
+                        confirmPendingAction()
+                        speakReply("Acceso autorizado, jefe.", actor)
+                    }
+                } else {
+                    if (hasPendingAgent) {
+                        denyPendingExecution(actor)
+                    } else {
+                        dismissPendingAction()
+                        speakReply("Acceso denegado, jefe. Acción cancelada.", actor)
+                    }
+                }
+                return
+            }
+        }
+
         activeJob?.cancel()
         cancelProgressNarration()
         voice.stopSpeaking()
@@ -559,6 +599,16 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 }
                 is DeterministicMatch.PlaybookTrigger -> {
                     runPlaybook(localMatch.idOrName, actor)
+                    return@launch
+                }
+                is DeterministicMatch.AgentUbuntuCreateScript -> {
+                    voice.clearMediaSilence()
+                    handleAgentCreateScriptAndRequestAuth(input, localMatch.scriptNameHint, actor)
+                    return@launch
+                }
+                is DeterministicMatch.AgentUbuntuRunCommand -> {
+                    voice.clearMediaSilence()
+                    handleAgentUbuntuCommand(localMatch.command, actor)
                     return@launch
                 }
                 is DeterministicMatch.InAppWindowRequest -> {
@@ -1111,9 +1161,25 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             clearTerminal()
             return
         }
+        val firstToken = ShellPolicyGuard.tokenize(clean).firstOrNull().orEmpty().lowercase(Locale.ROOT)
+        val isBuiltin = ShellPolicyGuard.isBuiltin(firstToken)
+        val shizukuTier = ShellPolicyGuard.classifyForShizuku(clean).tier
+        // No Settings detour: if it's a system/Shizuku command, prompt inline via the cinematic authorization window!
+        if (!isBuiltin && shizukuTier == ShellCommandTier.SHIZUKU_READ) {
+            openAgentAuthWindow(
+                title = "Ejecutar comando del sistema",
+                subtitle = "Jefe, autorízame a ejecutarlo.",
+                command = clean,
+                scriptPath = null,
+                scriptContent = null,
+                riskLabel = "SISTEMA",
+                sourceTag = "UBUNTU · ANDROID",
+                actor = "TERMINAL"
+            )
+            return
+        }
         viewModelScope.launch {
-            val allowShizuku = repository.isConsentAccepted(ConsentCategory.DIAGNOSTICS_CAPTURE.id)
-            val entry = shell.executeCommand(clean, allowShizuku = allowShizuku, recordHistory = true)
+            val entry = shell.executeCommand(clean, allowShizuku = false, recordHistory = true)
             if (entry.source == "CLEAR") {
                 clearTerminal()
                 return@launch
@@ -1123,6 +1189,281 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             repository.appendAudit("TERMINAL", "shell_exec", clean, "shell", entry.source, if (entry.isError) "ERROR" else "OK", entry.output.take(160))
             refreshShellWorkspace(_uiState.value.workspaceDir)
         }
+    }
+
+    private fun parseVoiceAuthDecision(raw: String): Boolean? {
+        val stripped = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .trim()
+        val denyPhrases = listOf(
+            "acceso denegado", "denegado", "denegar", "no lo ejecutes",
+            "no autorizo", "no ejecutar", "cancela", "cancelar", "rechazar", "detente"
+        )
+        if (denyPhrases.any { stripped == it || stripped.contains(it) }) return false
+        val approvePhrases = listOf(
+            "acceso autorizado", "autorizado", "autorizo", "autorizalo",
+            "permiso concedido", "si ejecuta", "ejecutalo", "adelante", "procede", "confirmo"
+        )
+        if (approvePhrases.any { stripped == it || stripped.contains(it) }) return true
+        return null
+    }
+
+    private fun isRiskyAgentCommand(cmd: String): Boolean {
+        val lower = cmd.lowercase(Locale.ROOT).trim()
+        val first = ShellPolicyGuard.tokenize(cmd).firstOrNull().orEmpty().lowercase(Locale.ROOT)
+        if (!ShellPolicyGuard.isBuiltin(first)) return true
+        val riskyTokens = setOf("rm", "mv", "write", "append", "curl", "sh", "bash", "source", "chmod", "mount", "umount")
+        if (first in riskyTokens) return true
+        return lower.contains("sed -i") || lower.contains(" >") || lower.contains(">>") || lower.contains("mkscript")
+    }
+
+    private suspend fun handleAgentCreateScriptAndRequestAuth(prompt: String, nameHint: String, actor: String) {
+        val slug = if (nameHint.isNotBlank()) {
+            nameHint.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]"), "_").take(24)
+        } else {
+            val words = Normalizer.normalize(prompt.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                .replace(Regex("[^a-z0-9 ]"), " ")
+                .split(Regex("\\s+"))
+                .filter { it.length >= 4 && it !in setOf("crea", "creame", "hazme", "escribe", "genera", "programa", "script", "para", "ubuntu", "bash", "archivo", "ejecutar", "ejecuta") }
+                .take(2)
+            (words.joinToString("_").ifBlank { "tarea_agente" }).take(24)
+        }
+        val scriptPath = "scripts/${slug}.sh"
+        val lowerPrompt = Normalizer.normalize(prompt.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+
+        val scriptBody = buildString {
+            appendLine("#!/usr/bin/env bash")
+            appendLine("# Generado por C.A.P.I.T.A.I.N. · Ubuntu 24.04")
+            appendLine("# Solicitud: ${prompt.take(90)}")
+            appendLine("echo \"=== C.A.P.I.T.A.I.N. · EJECUCION INICIADA ===\"")
+            appendLine("date")
+            when {
+                lowerPrompt.contains("almacen") || lowerPrompt.contains("storage") || lowerPrompt.contains("archivo") || lowerPrompt.contains("busca") -> {
+                    appendLine("echo \"--- Inspeccionando workspace y storage ---\"")
+                    appendLine("ls -la")
+                    appendLine("tree")
+                    appendLine("du")
+                }
+                lowerPrompt.contains("sistema") || lowerPrompt.contains("memoria") || lowerPrompt.contains("ram") || lowerPrompt.contains("info") -> {
+                    appendLine("echo \"--- Diagnostico del sistema ---\"")
+                    appendLine("neofetch")
+                    appendLine("sysinfo")
+                    appendLine("du")
+                }
+                else -> {
+                    appendLine("echo \"--- Entorno Ubuntu 24.04 ---\"")
+                    appendLine("pwd")
+                    appendLine("ls -la")
+                    appendLine("sysinfo")
+                }
+            }
+            appendLine("echo \"[OK] Script finalizado correctamente.\"")
+        }
+
+        val writeRes = shell.writeFile(scriptPath, scriptBody, append = false)
+        if (writeRes.isFailure) {
+            val errMsg = writeRes.exceptionOrNull()?.message ?: "No se pudo crear el script."
+            _uiState.value = _uiState.value.copy(
+                agentExecutionWindow = AgentExecutionWindowState(
+                    id = "exec_${System.currentTimeMillis()}",
+                    title = "Error al crear script",
+                    subtitle = errMsg,
+                    commandPreview = "mkscript $scriptPath",
+                    scriptPath = scriptPath,
+                    outputLines = listOf("[!] $errMsg"),
+                    status = AgentExecStatus.ERROR,
+                    riskLabel = "SCRIPT",
+                    sourceTag = "UBUNTU",
+                    layers = listOf(ExecutionLayerStep("Crear", failed = true))
+                )
+            )
+            speakReply("No pude crear el script, jefe. $errMsg", actor)
+            return
+        }
+
+        refreshShellWorkspace(_uiState.value.workspaceDir)
+        repository.addEpisode(prompt, "Script creado en $scriptPath. Esperando autorización para ejecutar.", "ubuntu-agent")
+        openAgentAuthWindow(
+            title = "Script listo: $scriptPath",
+            subtitle = "Script creado, jefe. Autorízame a ejecutarlo.",
+            command = "sh $scriptPath",
+            scriptPath = scriptPath,
+            scriptContent = scriptBody,
+            riskLabel = "EJECUCIÓN",
+            sourceTag = "UBUNTU",
+            actor = actor
+        )
+        speakReply("Script creado, jefe. Autorízame a ejecutarlo.", actor)
+    }
+
+    private suspend fun handleAgentUbuntuCommand(command: String, actor: String) {
+        val clean = command.trim()
+        if (clean.isEmpty()) return
+        if (isRiskyAgentCommand(clean)) {
+            openAgentAuthWindow(
+                title = "Autorizar ejecución Ubuntu",
+                subtitle = "Jefe, autorízame a ejecutarlo.",
+                command = clean,
+                scriptPath = null,
+                scriptContent = null,
+                riskLabel = if (clean.lowercase(Locale.ROOT).contains("rm")) "ALTO" else "MEDIO",
+                sourceTag = if (ShellPolicyGuard.isBuiltin(ShellPolicyGuard.tokenize(clean).firstOrNull().orEmpty().lowercase(Locale.ROOT))) "UBUNTU" else "UBUNTU · ANDROID",
+                actor = actor
+            )
+            speakReply("Jefe, autorízame a ejecutarlo.", actor)
+        } else {
+            executeInCinematicWindow(clean, scriptPath = null, scriptContent = null, actor = actor)
+        }
+    }
+
+    private fun openAgentAuthWindow(
+        title: String,
+        subtitle: String,
+        command: String,
+        scriptPath: String?,
+        scriptContent: String?,
+        riskLabel: String,
+        sourceTag: String,
+        actor: String
+    ) {
+        pendingAgentCommand = command
+        pendingAgentScriptPath = scriptPath
+        pendingAgentActor = actor
+        val layers = buildList {
+            if (scriptPath != null) add(ExecutionLayerStep("Script", done = true))
+            add(ExecutionLayerStep("Autorizar", active = true))
+            add(ExecutionLayerStep("Ejecutar"))
+            add(ExecutionLayerStep("Salida"))
+        }
+        _uiState.value = _uiState.value.copy(
+            agentExecutionWindow = AgentExecutionWindowState(
+                id = "exec_${System.currentTimeMillis()}",
+                title = title,
+                subtitle = subtitle,
+                commandPreview = command,
+                scriptPath = scriptPath,
+                scriptContent = scriptContent,
+                outputLines = emptyList(),
+                status = AgentExecStatus.AWAITING_AUTH,
+                riskLabel = riskLabel,
+                sourceTag = sourceTag,
+                layers = layers
+            )
+        )
+    }
+
+    fun authorizePendingExecution(actor: String = "UI") {
+        val cmd = pendingAgentCommand ?: return
+        val scriptPath = pendingAgentScriptPath
+        val scriptContent = _uiState.value.agentExecutionWindow?.scriptContent
+        val effectiveActor = if (actor == "UI") pendingAgentActor else actor
+        pendingAgentCommand = null
+        pendingAgentScriptPath = null
+        viewModelScope.launch {
+            executeInCinematicWindow(cmd, scriptPath, scriptContent, effectiveActor)
+        }
+    }
+
+    private suspend fun executeInCinematicWindow(
+        command: String,
+        scriptPath: String?,
+        scriptContent: String?,
+        actor: String
+    ) {
+        val execId = _uiState.value.agentExecutionWindow?.id ?: "exec_${System.currentTimeMillis()}"
+        val runLayers = buildList {
+            if (scriptPath != null) add(ExecutionLayerStep("Script", done = true))
+            add(ExecutionLayerStep("Autorizar", done = true))
+            add(ExecutionLayerStep("Ejecutar", active = true))
+            add(ExecutionLayerStep("Salida"))
+        }
+        _uiState.value = _uiState.value.copy(
+            agentExecutionWindow = AgentExecutionWindowState(
+                id = execId,
+                title = if (scriptPath != null) "Ejecutando $scriptPath" else "Ejecutando comando Ubuntu",
+                subtitle = "Acceso autorizado. Corriendo en vivo...",
+                commandPreview = command,
+                scriptPath = scriptPath,
+                scriptContent = scriptContent,
+                outputLines = listOf("[OK] Acceso autorizado por el jefe.", "Iniciando: $command"),
+                status = AgentExecStatus.RUNNING,
+                riskLabel = "AUTORIZADO",
+                sourceTag = _uiState.value.agentExecutionWindow?.sourceTag ?: "UBUNTU",
+                layers = runLayers
+            )
+        )
+        // Execute directly with allowShizuku = true once authorized by user (no Settings trip!)
+        val entry = shell.executeCommand(command, allowShizuku = true, recordHistory = true)
+        val mergedTerminal = (_uiState.value.terminalEntries + entry).takeLast(80)
+        val rawLines = entry.output.lines().ifEmpty { listOf("(Sin salida)") }
+        val finalLayers = buildList {
+            if (scriptPath != null) add(ExecutionLayerStep("Script", done = true))
+            add(ExecutionLayerStep("Autorizar", done = true))
+            add(ExecutionLayerStep("Ejecutar", done = !entry.isError, failed = entry.isError))
+            add(ExecutionLayerStep("Salida", done = !entry.isError, failed = entry.isError))
+        }
+        _uiState.value = _uiState.value.copy(
+            terminalEntries = mergedTerminal,
+            agentExecutionWindow = AgentExecutionWindowState(
+                id = execId,
+                title = if (entry.isError) "Ejecución con error" else if (scriptPath != null) "Completado: $scriptPath" else "Ejecución completada",
+                subtitle = if (entry.isError) "Revisa la salida para más detalles." else "Salida recibida en ${entry.durationMs} ms.",
+                commandPreview = command,
+                scriptPath = scriptPath,
+                scriptContent = scriptContent,
+                outputLines = rawLines,
+                status = if (entry.isError) AgentExecStatus.ERROR else AgentExecStatus.COMPLETED,
+                riskLabel = if (entry.isError) "ERROR" else "LISTO",
+                sourceTag = entry.source,
+                durationMs = entry.durationMs,
+                layers = finalLayers
+            )
+        )
+        repository.appendAudit(actor, "agent_ubuntu_exec", command, "ubuntu-agent", entry.source, if (entry.isError) "ERROR" else "OK", entry.output.take(180))
+        refreshShellWorkspace(_uiState.value.workspaceDir)
+        val voiceSummary = if (entry.isError) {
+            "Hubo un error al ejecutarlo, jefe."
+        } else {
+            "Acceso autorizado. Ejecución completada, jefe."
+        }
+        speakReply(voiceSummary, actor)
+    }
+
+    fun denyPendingExecution(actor: String = "UI") {
+        val current = _uiState.value.agentExecutionWindow ?: return
+        val cmd = pendingAgentCommand ?: current.commandPreview
+        pendingAgentCommand = null
+        pendingAgentScriptPath = null
+        val deniedLayers = buildList {
+            if (current.scriptPath != null) add(ExecutionLayerStep("Script", done = true))
+            add(ExecutionLayerStep("Autorizar", failed = true))
+            add(ExecutionLayerStep("Ejecutar"))
+            add(ExecutionLayerStep("Salida"))
+        }
+        _uiState.value = _uiState.value.copy(
+            agentExecutionWindow = current.copy(
+                title = "Acceso denegado",
+                subtitle = "Ejecución cancelada por orden del jefe.",
+                outputLines = listOf("[!] Acceso denegado. No se ejecutó: $cmd"),
+                status = AgentExecStatus.DENIED,
+                riskLabel = "CANCELADO",
+                layers = deniedLayers
+            )
+        )
+        viewModelScope.launch {
+            repository.appendAudit(actor, "agent_ubuntu_exec", cmd, "ubuntu-agent", "POLICY", "DENIED", "Acceso denegado por el usuario")
+        }
+        speakReply("Acceso denegado, jefe. Ejecución cancelada.", actor)
+    }
+
+    fun dismissAgentExecutionWindow() {
+        if (_uiState.value.agentExecutionWindow?.status == AgentExecStatus.AWAITING_AUTH) {
+            pendingAgentCommand = null
+            pendingAgentScriptPath = null
+        }
+        _uiState.value = _uiState.value.copy(agentExecutionWindow = null)
     }
 
     fun clearTerminal() {
@@ -1665,7 +2006,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun speakReply(text: String, actor: String = "UI") {
-        val continuous = actor == "VOICE" && _uiState.value.settings.continuousLoop
+        val awaitingAuth = _uiState.value.agentExecutionWindow?.status == AgentExecStatus.AWAITING_AUTH
+        val continuous = (actor == "VOICE" && _uiState.value.settings.continuousLoop) || awaitingAuth
         voice.speak(text.take(900)) {
             if (continuous && _uiState.value.activeReport == null && _uiState.value.pendingConfirmation == null) {
                 onExternalVoiceTrigger?.invoke()
@@ -1775,6 +2117,7 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         if (existing != null) {
             windowZCounter += 1
             val urlChanged = existing.url != resolvedUrl
+            val shouldAutoExpand = autoPlay && existing.heightDp in 1f..379f
             _uiState.value = _uiState.value.copy(
                 floatingWindows = current.map {
                     if (it.id == existing.id) {
@@ -1784,6 +2127,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                             kind = resolvedKind,
                             appKey = appKey,
                             isMinimized = false,
+                            widthDp = if (shouldAutoExpand) 0f else it.widthDp,
+                            heightDp = if (shouldAutoExpand) 0f else it.heightDp,
                             autoPlay = autoPlay,
                             zIndex = windowZCounter,
                             loadSeq = if (urlChanged) it.loadSeq + 1 else it.loadSeq
@@ -1793,23 +2138,19 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
             )
             return
         }
-        val cascadeOffset = (current.size % 4) * 18f
+        val cascadeOffset = (current.size % 4) * 14f
         windowZCounter += 1
-        val (wDp, hDp) = when (resolvedKind) {
-            InAppWindowKind.YOUTUBE -> 338f to 278f
-            InAppWindowKind.APP -> 332f to 304f
-            InAppWindowKind.WEB -> 326f to 310f
-        }
+        // 0f/0f triggers responsive auto-sizing in FloatingDesktopWindow based on actual viewport dimensions!
         val newWin = FloatingWindowState(
             id = "win_${System.currentTimeMillis()}",
             title = resolvedTitle,
             url = resolvedUrl,
             kind = resolvedKind,
             appKey = appKey,
-            xDp = 16f + cascadeOffset,
-            yDp = 76f + cascadeOffset,
-            widthDp = wDp,
-            heightDp = hDp,
+            xDp = 6f + cascadeOffset,
+            yDp = 54f + cascadeOffset,
+            widthDp = 0f,
+            heightDp = 0f,
             zIndex = windowZCounter,
             autoPlay = autoPlay,
             loadSeq = 1

@@ -97,6 +97,9 @@ class VoiceEngine(private val context: Context) {
     private val _kokoroStatus = MutableStateFlow("Configura clave o servidor HTTPS para activar Kokoro-82M.")
     val kokoroStatus: StateFlow<String> = _kokoroStatus.asStateFlow()
 
+    private val _spanishVoiceMissing = MutableStateFlow(false)
+    val spanishVoiceMissing: StateFlow<Boolean> = _spanishVoiceMissing.asStateFlow()
+
     private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
@@ -110,11 +113,7 @@ class VoiceEngine(private val context: Context) {
                 textToSpeech = TextToSpeech(context.applicationContext) { status ->
                     ttsReady = status == TextToSpeech.SUCCESS
                     if (ttsReady) {
-                        val latam = Locale.forLanguageTag("es-419")
-                        val setRes = runCatching { textToSpeech?.setLanguage(latam) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-                        if (setRes == TextToSpeech.LANG_MISSING_DATA || setRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                            runCatching { textToSpeech?.setLanguage(Locale.forLanguageTag("es-MX")) }
-                        }
+                        ensureSpanishLocaleOnEngine()
                         refreshVoices()
                         applyPreferredOrBestVoice()
                         textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -219,28 +218,60 @@ class VoiceEngine(private val context: Context) {
         }
     }
 
+    private fun isVoiceInstalled(voice: Voice): Boolean {
+        val features = voice.features ?: return true
+        return !features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+    }
+
+    private fun isSpanishLocale(locale: Locale?): Boolean {
+        return locale?.language?.equals("es", ignoreCase = true) == true
+    }
+
+    private fun ensureSpanishLocaleOnEngine(): Boolean {
+        val tts = textToSpeech ?: return false
+        val candidates = listOf(
+            Locale.forLanguageTag("es-MX"),
+            Locale.forLanguageTag("es-419"),
+            Locale.forLanguageTag("es-US"),
+            Locale.forLanguageTag("es-ES"),
+            Locale.forLanguageTag("es")
+        )
+        for (loc in candidates) {
+            val res = runCatching { tts.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (res == TextToSpeech.LANG_AVAILABLE ||
+                res == TextToSpeech.LANG_COUNTRY_AVAILABLE ||
+                res == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun rankSpanishVoices(voices: Set<Voice>): List<Voice> {
-        val spanish = voices.filter { it.locale.language.equals("es", ignoreCase = true) }
-        val pool = if (spanish.isNotEmpty()) spanish else voices.toList()
+        val spanish = voices.filter { isSpanishLocale(it.locale) }
+        if (spanish.isEmpty()) return emptyList()
+        val installedSpanish = spanish.filter { isVoiceInstalled(it) }
+        val pool = if (installedSpanish.isNotEmpty()) installedSpanish else spanish
         return pool.sortedWith(
             compareByDescending<Voice> { voice ->
                 var score = 0
+                if (isVoiceInstalled(voice)) score += 300
                 if (voice.quality >= Voice.QUALITY_VERY_HIGH) score += 50
                 else if (voice.quality >= Voice.QUALITY_HIGH) score += 35
                 else if (voice.quality >= Voice.QUALITY_NORMAL) score += 15
                 val country = voice.locale.country.uppercase(Locale.ROOT)
                 score += when (country) {
                     "MX" -> 28
-                    "US" -> 24
                     "419" -> 26
+                    "US" -> 24
                     "CO", "AR", "CL" -> 18
-                    "ES" -> 12
-                    else -> 6
+                    "ES" -> 16
+                    else -> 8
                 }
                 val lower = voice.name.lowercase(Locale.ROOT)
                 if (lower.contains("neural") || lower.contains("wavenet") || lower.contains("studio")) score += 30
                 if (!voice.isNetworkConnectionRequired) score += 20
-                if (voice.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) score -= 200
                 score
             }.thenBy { it.name }
         )
@@ -248,16 +279,30 @@ class VoiceEngine(private val context: Context) {
 
     private fun applyPreferredOrBestVoice() {
         val tts = textToSpeech ?: return
+        var spanishConfigured = false
         runCatching {
-            val voices = tts.voices ?: return@runCatching
+            val voices = tts.voices.orEmpty()
+            val rankedSpanish = rankSpanishVoices(voices)
             val chosen = if (preferredVoiceName.isNotBlank()) {
-                voices.firstOrNull { it.name == preferredVoiceName }
+                voices.firstOrNull {
+                    it.name == preferredVoiceName && isVoiceInstalled(it) && isSpanishLocale(it.locale)
+                } ?: rankedSpanish.firstOrNull { isVoiceInstalled(it) }
             } else {
-                rankSpanishVoices(voices).firstOrNull()
+                rankedSpanish.firstOrNull { isVoiceInstalled(it) }
             }
             if (chosen != null) {
+                tts.setLanguage(chosen.locale)
                 tts.voice = chosen
+                spanishConfigured = true
+            } else {
+                spanishConfigured = ensureSpanishLocaleOnEngine()
             }
+        }.onFailure {
+            spanishConfigured = ensureSpanishLocaleOnEngine()
+        }
+        _spanishVoiceMissing.value = !spanishConfigured
+        if (!spanishConfigured && !(kokoroConfig.enabled && kokoroConfig.isRemoteReady)) {
+            _kokoroStatus.value = "No hay voz española instalada en Android. Instala 'Español' en Síntesis de voz o configura Kokoro."
         }
         runCatching { tts.setSpeechRate((speechRate + moodRateOffset).coerceIn(0.68f, 1.58f)) }
         runCatching { tts.setPitch((speechPitch + moodPitchOffset).coerceIn(0.75f, 1.32f)) }
@@ -358,6 +403,18 @@ class VoiceEngine(private val context: Context) {
         if (mediaSilenceActive || sessionId != activeSessionId) return
         val tts = textToSpeech
         if (tts == null || !ttsReady) {
+            finishSession(sessionId)
+            return
+        }
+        val currentVoiceIsSpanish = runCatching { isSpanishLocale(tts.voice?.locale) }.getOrDefault(false)
+        if (!currentVoiceIsSpanish) {
+            applyPreferredOrBestVoice()
+        }
+        val verifiedSpanish = runCatching {
+            isSpanishLocale(tts.voice?.locale) || isSpanishLocale(tts.language)
+        }.getOrDefault(false)
+        if (_spanishVoiceMissing.value || !verifiedSpanish) {
+            _kokoroStatus.value = "Voz española no instalada en este dispositivo. Instala el paquete 'Español' en Síntesis de voz o configura Kokoro."
             finishSession(sessionId)
             return
         }

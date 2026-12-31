@@ -83,6 +83,20 @@ object KokoroVoiceCatalog {
     fun find(voiceId: String): KokoroVoiceProfile {
         return voices.firstOrNull { it.id.equals(voiceId, ignoreCase = true) } ?: voices.first()
     }
+
+    fun resolveLangCode(voiceId: String): String {
+        val id = voiceId.trim().lowercase()
+        return when {
+            id.startsWith("ef_") || id.startsWith("em_") -> "e"
+            id.startsWith("ff_") || id.startsWith("fm_") -> "f"
+            id.startsWith("bf_") || id.startsWith("bm_") -> "b"
+            id.startsWith("if_") || id.startsWith("im_") -> "i"
+            id.startsWith("pf_") || id.startsWith("pm_") -> "p"
+            id.startsWith("jf_") || id.startsWith("jm_") -> "j"
+            id.startsWith("zf_") || id.startsWith("zm_") -> "z"
+            else -> "a"
+        }
+    }
 }
 
 class KokoroTtsClient(private val cacheDir: File) {
@@ -118,10 +132,13 @@ class KokoroTtsClient(private val cacheDir: File) {
         }
 
         val url = config.resolveSpeechUrl()
+        val resolvedVoice = config.voiceId.trim().ifBlank { KokoroConfig.DEFAULT_VOICE_ID }
+        val langCode = KokoroVoiceCatalog.resolveLangCode(resolvedVoice)
         val payload = JSONObject()
             .put("model", config.modelId.trim().ifBlank { KokoroConfig.DEFAULT_MODEL })
             .put("input", cleanText)
-            .put("voice", config.voiceId.trim().ifBlank { KokoroConfig.DEFAULT_VOICE_ID })
+            .put("voice", resolvedVoice)
+            .put("lang_code", langCode)
             .put("speed", speed.coerceIn(0.65f, 1.55f).toDouble())
             .put("response_format", "mp3")
             .toString()
