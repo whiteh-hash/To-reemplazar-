@@ -1,0 +1,393 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import com.example.brain.KeyUsageInfo
+import com.example.brain.OpenRouterClient
+import com.example.security.CapitainAccentTheme
+import com.example.system.DiagnosticCheckItem
+import com.example.system.UpdateCheckResult
+import com.example.ui.theme.AmberAttention
+import com.example.ui.theme.CyanPresence
+import com.example.ui.theme.EmeraldNominal
+import com.example.ui.theme.ObsidianElevated
+import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.VoiceFontPreset
+import com.example.voice.VoiceOption
+import java.util.Locale
+
+data class SystemSettingsSnapshot(
+    val selectedVoiceName: String = "",
+    val speechRate: Float = 1.04f,
+    val speechPitch: Float = 1.0f,
+    val preferOfflineStt: Boolean = false,
+    val continuousLoop: Boolean = false,
+    val carMode: Boolean = false,
+    val quietHoursEnabled: Boolean = false,
+    val shakeToTalk: Boolean = false,
+    val strictLocalOnly: Boolean = false,
+    val accentTheme: CapitainAccentTheme = CapitainAccentTheme.CYAN,
+    val highContrast: Boolean = false,
+    val fontScaleBoost: Float = 1.0f,
+    val reducedMotion: Boolean = false,
+    val adBlockEnabled: Boolean = true,
+    val readNotificationsAloud: Boolean = false,
+    val defaultCity: String = "",
+    val githubRepo: String = "",
+    val preferredModel: String = "",
+    val voiceFontPreset: VoiceFontPreset = VoiceFontPreset.MIXED_ARTISTIC
+)
+
+@Composable
+fun SystemHubScreen(
+    settings: SystemSettingsSnapshot,
+    voices: List<VoiceOption>,
+    diagnostics: List<DiagnosticCheckItem>,
+    keyUsage: KeyUsageInfo?,
+    modelLatencyText: String,
+    updateResult: UpdateCheckResult?,
+    diagnosticJson: String?,
+    onUpdateSettings: (SystemSettingsSnapshot) -> Unit,
+    onProbeLatency: (String) -> Unit,
+    onFetchKeyUsage: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onSelfWhitelistBattery: () -> Unit,
+    onExportDiagnostic: () -> Unit,
+    onCheckGitHubUpdate: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    var cityDraft by remember(settings.defaultCity) { mutableStateOf(settings.defaultCity) }
+    var repoDraft by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 720.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                SettingsSection("VOZ Y CONVERSACIÓN") {
+                    Text(
+                        text = "Velocidad: ${String.format(Locale.US, "%.2fx", settings.speechRate)}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Slider(
+                        value = settings.speechRate,
+                        onValueChange = { onUpdateSettings(settings.copy(speechRate = it)) },
+                        valueRange = 0.7f..1.5f
+                    )
+                    Text(
+                        text = "Tono: ${String.format(Locale.US, "%.2f", settings.speechPitch)}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Slider(
+                        value = settings.speechPitch,
+                        onValueChange = { onUpdateSettings(settings.copy(speechPitch = it)) },
+                        valueRange = 0.75f..1.3f
+                    )
+                    if (voices.isNotEmpty()) {
+                        Text("Voz instalada en dispositivo", style = MaterialTheme.typography.labelSmall, color = CyanPresence)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(voices, key = { it.name }) { voice ->
+                                FilterChip(
+                                    selected = settings.selectedVoiceName == voice.name,
+                                    onClick = { onUpdateSettings(settings.copy(selectedVoiceName = voice.name)) },
+                                    label = { Text(voice.label, maxLines = 1) }
+                                )
+                            }
+                        }
+                    }
+                    ToggleRow("Preferir STT offline", settings.preferOfflineStt) {
+                        onUpdateSettings(settings.copy(preferOfflineStt = it))
+                    }
+                    ToggleRow("Conversación continua", settings.continuousLoop) {
+                        onUpdateSettings(settings.copy(continuousLoop = it))
+                    }
+                    ToggleRow("Modo coche (solo voz)", settings.carMode) {
+                        onUpdateSettings(settings.copy(carMode = it))
+                    }
+                    ToggleRow("Agitar para hablar", settings.shakeToTalk) {
+                        onUpdateSettings(settings.copy(shakeToTalk = it))
+                    }
+                    ToggleRow("Horas de silencio (23:00–07:00)", settings.quietHoursEnabled) {
+                        onUpdateSettings(settings.copy(quietHoursEnabled = it))
+                    }
+                    ToggleRow("Leer notificaciones en voz alta", settings.readNotificationsAloud) {
+                        onUpdateSettings(settings.copy(readNotificationsAloud = it))
+                    }
+                }
+            }
+
+            item {
+                SettingsSection("APARIENCIA Y ACCESIBILIDAD") {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(CapitainAccentTheme.entries) { theme ->
+                            FilterChip(
+                                selected = settings.accentTheme == theme,
+                                onClick = { onUpdateSettings(settings.copy(accentTheme = theme)) },
+                                label = { Text(theme.label) }
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Tipografía artística en tiempo real",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanPresence
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(VoiceFontPreset.entries) { preset ->
+                            FilterChip(
+                                selected = settings.voiceFontPreset == preset,
+                                onClick = { onUpdateSettings(settings.copy(voiceFontPreset = preset)) },
+                                label = { Text(preset.label, maxLines = 1) },
+                                modifier = Modifier.testTag("settings_voice_font_${preset.id}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Escala de texto: ${String.format(Locale.US, "%.0f%%", settings.fontScaleBoost * 100f)}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Slider(
+                        value = settings.fontScaleBoost,
+                        onValueChange = { onUpdateSettings(settings.copy(fontScaleBoost = it)) },
+                        valueRange = 0.9f..1.3f
+                    )
+                    ToggleRow("Alto contraste", settings.highContrast) {
+                        onUpdateSettings(settings.copy(highContrast = it))
+                    }
+                    ToggleRow("Movimiento reducido", settings.reducedMotion) {
+                        onUpdateSettings(settings.copy(reducedMotion = it))
+                    }
+                    ToggleRow("Bloqueo de rastreadores en ventanas", settings.adBlockEnabled) {
+                        onUpdateSettings(settings.copy(adBlockEnabled = it))
+                    }
+                }
+            }
+
+            item {
+                SettingsSection("CEREBRO OPENROUTER Y PRIVACIDAD") {
+                    ToggleRow("Modo estricto solo local (bloquea nube)", settings.strictLocalOnly) {
+                        onUpdateSettings(settings.copy(strictLocalOnly = it))
+                    }
+                    Text("Modelo preferido", style = MaterialTheme.typography.labelSmall, color = CyanPresence)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = settings.preferredModel.isBlank(),
+                                onClick = { onUpdateSettings(settings.copy(preferredModel = "")) },
+                                label = { Text("Auto failover") }
+                            )
+                        }
+                        items(OpenRouterClient.TOOL_MODEL_FAILOVER_POOL) { model ->
+                            FilterChip(
+                                selected = settings.preferredModel == model,
+                                onClick = { onUpdateSettings(settings.copy(preferredModel = model)) },
+                                label = { Text(model.substringAfterLast("/").take(18)) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { onProbeLatency(settings.preferredModel.ifBlank { OpenRouterClient.TOOL_MODEL_FAILOVER_POOL.first() }) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Icon(Icons.Outlined.Speed, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanPresence)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Probar latencia", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = onFetchKeyUsage, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Text("Ver cuota", maxLines = 1)
+                        }
+                    }
+                    if (modelLatencyText.isNotBlank()) {
+                        Text(modelLatencyText, style = MaterialTheme.typography.labelSmall, color = CyanPresence)
+                    }
+                    keyUsage?.let { info ->
+                        Surface(shape = RoundedCornerShape(10.dp), color = ObsidianElevated, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text("Clave: ${info.label} · ${info.latencyMs} ms", style = MaterialTheme.typography.labelMedium, color = CyanPresence)
+                                val limitStr = if (info.limitUsd < 0) "sin límite" else String.format(Locale.US, "$%.2f", info.limitUsd)
+                                Text(
+                                    text = String.format(Locale.US, "Uso: $%.4f · Límite: %s · Tier gratuito: %s", info.usageUsd, limitStr, if (info.isFreeTier) "sí" else "no"),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = cityDraft,
+                            onValueChange = { cityDraft = it },
+                            label = { Text("Ciudad fija para clima") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = { onUpdateSettings(settings.copy(defaultCity = cityDraft)) }) { Text("Guardar") }
+                    }
+                }
+            }
+
+            item {
+                SettingsSection("COMPATIBILIDAD Y SUPERVIVENCIA S20") {
+                    diagnostics.forEach { item ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (item.ok) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (item.ok) EmeraldNominal else AmberAttention,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onBackground)
+                                Text(item.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Icon(Icons.Outlined.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Batería", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = onOpenNotificationSettings, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Icon(Icons.Outlined.Notifications, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Notif.", maxLines = 1)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = onSelfWhitelistBattery, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Text("Doze Shizuku", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = onExportDiagnostic, modifier = Modifier.weight(1f).height(48.dp)) {
+                            Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Diagnóstico", maxLines = 1)
+                        }
+                    }
+                    if (diagnosticJson != null) {
+                        OutlinedButton(
+                            onClick = { clipboard.setText(AnnotatedString(diagnosticJson)) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Copiar reporte diagnóstico limpio") }
+                    }
+                }
+            }
+
+            item {
+                SettingsSection("ACTUALIZACIONES GITHUB RELEASES") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = repoDraft,
+                            onValueChange = { repoDraft = it },
+                            placeholder = { Text("usuario/repositorio") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("github_repo_input")
+                        )
+                        Button(onClick = {
+                            onUpdateSettings(settings.copy(githubRepo = repoDraft))
+                            onCheckGitHubUpdate(repoDraft)
+                        }) {
+                            Icon(Icons.Outlined.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Revisar")
+                        }
+                    }
+                    updateResult?.let { u ->
+                        Text(
+                            text = if (u.isNewer) "Nueva versión disponible: ${u.latestTag}" else "Al día (${u.latestTag})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (u.isNewer) EmeraldNominal else CyanPresence
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurface,
+        border = BorderStroke(1.dp, ObsidianOutline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.labelLarge, color = CyanPresence)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
