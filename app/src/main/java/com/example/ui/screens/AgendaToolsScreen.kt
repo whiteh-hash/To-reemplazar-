@@ -113,7 +113,14 @@ fun AgendaToolsScreen(
     onClearNotifications: () -> Unit,
     onLoadPodcastFeed: (String) -> Unit,
     onPlayPodcast: (PodcastEpisode) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    focusTimer: FocusTimerState = FocusTimerState(),
+    onSelectFocusMode: (FocusMode) -> Unit = {},
+    onToggleFocusTimer: () -> Unit = {},
+    onResetFocusTimer: () -> Unit = {},
+    onToggleStopwatch: () -> Unit = {},
+    onResetStopwatch: () -> Unit = {},
+    onLaunchInApp: (query: String, title: String, kind: String) -> Unit = { _, _, _ -> }
 ) {
     DisposableEffect(Unit) {
         onStartSensors()
@@ -141,6 +148,27 @@ fun AgendaToolsScreen(
             contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item {
+                FocusPomodoroCard(
+                    state = focusTimer,
+                    onSelectMode = onSelectFocusMode,
+                    onToggleFocus = onToggleFocusTimer,
+                    onResetFocus = onResetFocusTimer,
+                    onToggleStopwatch = onToggleStopwatch,
+                    onResetStopwatch = onResetStopwatch
+                )
+            }
+
+            item {
+                InAppLaunchpadCard(
+                    onLaunchApp = onLaunchInApp
+                )
+            }
+
+            item {
+                SmartUtilityLabCard()
+            }
+
             item {
                 WeatherCard(
                     weather = weather,

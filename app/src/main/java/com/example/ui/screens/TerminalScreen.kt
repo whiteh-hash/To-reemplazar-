@@ -31,6 +31,8 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
@@ -106,10 +108,14 @@ fun TerminalScreen(
     onOpenTermux: () -> Unit,
     onRunPlaybook: (String) -> Unit,
     onCreatePlaybook: (String, String, String, String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    commandHistory: List<String> = emptyList(),
+    onGetSuggestions: (String) -> List<String> = { emptyList() }
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
     var commandDraft by remember { mutableStateOf("") }
+    var historyIndex by remember { mutableIntStateOf(-1) }
+    var savedDraft by remember { mutableStateOf("") }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showNewPlaybookDialog by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
@@ -117,20 +123,28 @@ fun TerminalScreen(
 
     val quickCommands = remember {
         listOf(
-            "help",
-            "sysinfo",
+            "neofetch",
             "ubuntu",
+            "ls -la",
+            "apt list",
+            "cat .ubuntu/os-release",
+            "sh scripts/hello_pipeline.sh",
+            "alias",
+            "env",
             "tree",
-            "du",
-            "playbooks",
+            "sysinfo",
+            "motd",
             "df -h",
-            "free -m",
             "ps",
-            "dumpsys battery",
-            "ip addr",
-            "logcat -d -t 25"
+            "help"
         )
     }
+
+    val liveSuggestions = remember(commandDraft, env?.currentDir, commandHistory.size) {
+        onGetSuggestions(commandDraft)
+    }
+
+    val promptPath = env?.currentDir ?: "~"
 
     LaunchedEffect(entries.size, activeTab) {
         if (activeTab == 0 && entries.isNotEmpty()) {
@@ -228,10 +242,14 @@ fun TerminalScreen(
                                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Icon(Icons.Outlined.Terminal, contentDescription = null, tint = CyanPresence, modifier = Modifier.size(20.dp))
-                                            Text("Consola segura lista", style = MaterialTheme.typography.titleMedium, color = TitaniumPrimary)
+                                            Text(
+                                                "Ubuntu ${env?.ubuntuLayerVersion ?: "24.04 LTS"} · Shell avanzado",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = TitaniumPrimary
+                                            )
                                         }
                                         Text(
-                                            text = "Combina un workspace local persistente (archivos, JSON, CSV, ZIP, hash, matemáticas y playbooks) con consultas reales Android vía Shizuku UID 2000.",
+                                            text = "Entorno offline compilado en el APK con tuberías (|), cadenas (&&, ||, ;), redirección (>, >>), variables (\$VAR/export), alias, cd/pwd, scripts sh, curl HTTPS, apt y utilidades GNU. Combínalo con Shizuku UID 2000 o usa 'ubuntu setup' para binarios ARM64 en Termux + PRoot.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = TitaniumSecondary
                                         )
@@ -243,13 +261,116 @@ fun TerminalScreen(
                                 TerminalEntryCard(
                                     entry = entry,
                                     onCopy = { clipboard.setText(AnnotatedString(entry.output)) },
-                                    onReplay = { commandDraft = entry.command }
+                                    onReplay = {
+                                        commandDraft = entry.command
+                                        historyIndex = -1
+                                    }
                                 )
                             }
                         }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
+
+                    if (commandDraft.isNotBlank() && liveSuggestions.isNotEmpty()) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp)
+                                .testTag("terminal_autocomplete_strip")
+                        ) {
+                            items(liveSuggestions) { suggestion ->
+                                AssistChip(
+                                    onClick = {
+                                        val trimmedStart = commandDraft.trimStart()
+                                        commandDraft = if (!trimmedStart.contains(' ')) {
+                                            suggestion
+                                        } else {
+                                            commandDraft.substringBeforeLast(' ') + " " + suggestion
+                                        }
+                                        historyIndex = -1
+                                    },
+                                    label = {
+                                        Text(
+                                            text = suggestion,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    colors = AssistChipDefaults.assistChipColors(
+                                        containerColor = CyanDeepContainer,
+                                        labelColor = CyanPresence
+                                    ),
+                                    border = BorderStroke(1.dp, CyanPresence.copy(alpha = 0.4f))
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "capitain@ubuntu:$promptPath$",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AmberAttention,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("terminal_prompt_label")
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    if (commandHistory.isEmpty()) return@IconButton
+                                    if (historyIndex == -1) {
+                                        savedDraft = commandDraft
+                                        historyIndex = commandHistory.lastIndex
+                                    } else if (historyIndex > 0) {
+                                        historyIndex -= 1
+                                    }
+                                    commandDraft = commandHistory[historyIndex]
+                                },
+                                enabled = commandHistory.isNotEmpty(),
+                                modifier = Modifier.testTag("terminal_history_up")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.KeyboardArrowUp,
+                                    contentDescription = "Comando anterior",
+                                    tint = if (commandHistory.isNotEmpty()) CyanPresence else TitaniumSecondary.copy(alpha = 0.35f)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (historyIndex == -1) return@IconButton
+                                    val nextIndex = historyIndex + 1
+                                    if (nextIndex >= commandHistory.size) {
+                                        historyIndex = -1
+                                        commandDraft = savedDraft
+                                    } else {
+                                        historyIndex = nextIndex
+                                        commandDraft = commandHistory[nextIndex]
+                                    }
+                                },
+                                enabled = historyIndex != -1,
+                                modifier = Modifier.testTag("terminal_history_down")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = "Siguiente comando",
+                                    tint = if (historyIndex != -1) CyanPresence else TitaniumSecondary.copy(alpha = 0.35f)
+                                )
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier
@@ -260,11 +381,14 @@ fun TerminalScreen(
                     ) {
                         OutlinedTextField(
                             value = commandDraft,
-                            onValueChange = { commandDraft = it },
+                            onValueChange = {
+                                commandDraft = it
+                                historyIndex = -1
+                            },
                             singleLine = true,
                             placeholder = {
                                 Text(
-                                    text = "ls, sysinfo, calc 2^10, df -h...",
+                                    text = "neofetch, ls | grep sh, cat f > out...",
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.sp
                                 )
@@ -279,6 +403,7 @@ fun TerminalScreen(
                                     if (commandDraft.isNotBlank()) {
                                         onRunCommand(commandDraft)
                                         commandDraft = ""
+                                        historyIndex = -1
                                     }
                                 }
                             ),
@@ -297,6 +422,7 @@ fun TerminalScreen(
                                 if (commandDraft.isNotBlank()) {
                                     onRunCommand(commandDraft)
                                     commandDraft = ""
+                                    historyIndex = -1
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -614,17 +740,38 @@ private fun EnvironmentHeaderStrip(
                 .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val shizukuText = if (env?.shizukuConnected == true) {
                     "SHIZUKU UID ${env.shizukuUid}"
                 } else {
                     "SANDBOX LOCAL"
                 }
+                val ubuntuVersion = env?.ubuntuLayerVersion ?: "24.04 LTS"
+                val currentDir = env?.currentDir ?: "~"
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "UBUNTU $ubuntuVersion",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = AmberAttention
+                    )
+                    Text(
+                        text = shizukuText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (env?.shizukuConnected == true) EmeraldNominal else CyanPresence
+                    )
+                }
                 Text(
-                    text = shizukuText,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (env?.shizukuConnected == true) EmeraldNominal else CyanPresence
+                    text = "capitain@ubuntu:$currentDir" + if (env != null && env.aliasesCount > 0) " · ${env.aliasesCount} alias" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = CyanPresence,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 if (env != null) {
                     Text(
@@ -731,15 +878,15 @@ private fun UbuntuBridgeCard(
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "PUENTE UBUNTU / TERMUX",
+                text = "CAPA UBUNTU ${env?.ubuntuLayerVersion ?: "24.04 LTS"} + PUENTE TERMUX",
                 style = MaterialTheme.typography.labelLarge,
                 color = AmberAttention
             )
             Text(
                 text = if (env?.termuxInstalled == true) {
-                    "Termux ${env.termuxVersion} detectado. Puedes generar el script PRoot oficial para instalar Ubuntu real sin root."
+                    "El perfil Ubuntu ${env.ubuntuLayerVersion} está compilado en este APK y funciona offline con shell avanzado. Termux ${env.termuxVersion} detectado: genera el script PRoot para paquetes nativos ARM64 (python3, git, gcc) sin root."
                 } else {
-                    "Android 13 y las políticas de Play no permiten empaquetar ni ejecutar binarios Ubuntu dentro de este APK. Usa la consola integrada + Shizuku ahora, o genera el script oficial para Termux + PRoot."
+                    "La capa Ubuntu ${env?.ubuntuLayerVersion ?: "24.04 LTS"} (os-release, motd, scripts y shell GNU) se compila en el APK y corre offline. Por políticas W^X de Android, los binarios ARM64 nativos (python3, git, gcc) requieren ejecutar el script incluido en Termux + PRoot."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = TitaniumSecondary

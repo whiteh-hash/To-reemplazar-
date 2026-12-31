@@ -54,14 +54,19 @@ object ShellPolicyGuard {
     private val allowedNamespaces = setOf("system", "global", "secure")
 
     private val builtinCommands = setOf(
-        "help", "ls", "tree", "cat", "write", "append", "mkdir", "cp", "mv",
-        "rm", "find", "grep", "head", "tail", "wc", "stat", "du", "sha256",
-        "hash", "base64", "calc", "json", "csv", "zip", "unzip", "sysinfo",
-        "env", "ubuntu", "termux", "playbooks", "run", "history", "clear",
-        "echo", "date", "pwd", "whoami", "id", "uname"
+        "help", "ls", "ll", "la", "tree", "cat", "write", "append", "mkdir", "touch",
+        "cp", "mv", "rm", "find", "grep", "head", "tail", "wc", "stat", "du",
+        "sort", "uniq", "cut", "tr", "rev", "sed", "seq", "nl", "dirname", "basename",
+        "sha256", "hash", "base64", "calc", "json", "csv", "zip", "unzip",
+        "sysinfo", "neofetch", "screenfetch", "env", "printenv", "export", "unset",
+        "alias", "unalias", "cd", "pwd", "which", "type", "sleep", "true", "false",
+        "sh", "bash", "source", "curl", "apt", "ubuntu", "termux", "playbooks",
+        "run", "history", "clear", "echo", "date", "whoami", "id", "uname", "motd"
     )
 
     fun isBuiltin(firstToken: String): Boolean = firstToken.lowercase() in builtinCommands
+
+    fun allBuiltinNames(): List<String> = builtinCommands.sorted()
 
     fun classifyForShizuku(rawCommand: String): ShellPolicyDecision {
         val trimmed = rawCommand.trim()

@@ -1,0 +1,22 @@
+{
+  "name": "capitain-ubuntu-userland",
+  "version": "24.04.1-lts",
+  "compiled_in_apk": true,
+  "description": "Capa de shell avanzada estilo Ubuntu/GNU compilada en Kotlin y empaquetada dentro del APK, con puente oficial hacia Termux + PRoot para binarios ARM64 nativos.",
+  "builtin_packages": [
+    { "name": "coreutils", "version": "9.4-cap", "status": "installed", "commands": "ls, cp, mv, rm, mkdir, touch, cat, head, tail, wc, sort, uniq, cut, tr, rev, seq, nl, dirname, basename, stat, du, pwd, cd, echo, date, whoami, id, uname, sleep, true, false" },
+    { "name": "grep-sed", "version": "3.11-cap", "status": "installed", "commands": "grep (-i -v -c -n), sed (s/old/new/[g]), find, tree" },
+    { "name": "shell-sh", "version": "5.2-cap", "status": "installed", "commands": "pipes (|), chaining (&&, ||, ;), redirects (>, >>), $VARS, export, unset, alias, unalias, source, sh, bash, history, which, type" },
+    { "name": "net-tools", "version": "2.1-cap", "status": "installed", "commands": "curl (HTTPS via OkHttp)" },
+    { "name": "data-utils", "version": "1.7-cap", "status": "installed", "commands": "json, csv, calc, hash/sha256, base64, zip, unzip" },
+    { "name": "sys-bridge", "version": "2.0-cap", "status": "installed", "commands": "neofetch, sysinfo, env, ubuntu, termux, playbooks" }
+  ],
+  "termux_proot_packages": [
+    { "name": "python3", "note": "Requiere Ubuntu PRoot vía Termux ('ubuntu setup')" },
+    { "name": "nodejs", "note": "Requiere Ubuntu PRoot vía Termux ('ubuntu setup')" },
+    { "name": "git", "note": "Requiere Ubuntu PRoot vía Termux ('ubuntu setup')" },
+    { "name": "gcc", "note": "Requiere Ubuntu PRoot vía Termux ('ubuntu setup')" },
+    { "name": "ffmpeg", "note": "Requiere Ubuntu PRoot vía Termux ('ubuntu setup')" },
+    { "name": "docker", "note": "No soportado sin kernel con cgroups/namespaces" }
+  ]
+}

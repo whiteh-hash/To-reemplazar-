@@ -53,6 +53,8 @@ import com.example.system.WeatherReport
 import com.example.tools.ConsentCategory
 import com.example.tools.PendingConfirmation
 import com.example.tools.ToolExecutionResult
+import com.example.ui.screens.FocusMode
+import com.example.ui.screens.FocusTimerState
 import com.example.ui.screens.SystemSettingsSnapshot
 import com.example.ui.state.AuraPhase
 import com.example.ui.state.AuraState
@@ -134,7 +136,8 @@ data class CapitainUiState(
     val workspaceFiles: List<WorkspaceFileItem> = emptyList(),
     val playbooks: List<PlaybookSummary> = emptyList(),
     val previewFileTitle: String? = null,
-    val previewFileContent: String? = null
+    val previewFileContent: String? = null,
+    val focusTimer: FocusTimerState = FocusTimerState()
 )
 
 class CapitainViewModel(application: Application) : AndroidViewModel(application) {
@@ -220,6 +223,8 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     private var activeJob: Job? = null
     private var auraFadeJob: Job? = null
     private var progressSpeechJob: Job? = null
+    private var focusJob: Job? = null
+    private var stopwatchJob: Job? = null
     private var researchTelemetry = ResearchTelemetry()
     private var windowZCounter = 1
     var onExternalVoiceTrigger: (() -> Unit)? = null
@@ -529,6 +534,12 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
                 }
                 is DeterministicMatch.UndoRequest -> {
                     undoLastAction()
+                    return@launch
+                }
+                is DeterministicMatch.FocusCommand -> {
+                    val reply = handleFocusCommand(localMatch.action, localMatch.minutes)
+                    repository.addEpisode(input, reply, "local-focus")
+                    speakReply(reply, actor)
                     return@launch
                 }
                 is DeterministicMatch.WindowCommand -> {
@@ -1107,6 +1118,10 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
     fun clearTerminal() {
         _uiState.value = _uiState.value.copy(terminalEntries = emptyList())
     }
+
+    fun getShellHistory(): List<String> = shell.getHistory()
+
+    fun getShellSuggestions(prefix: String): List<String> = shell.getAutocompleteSuggestions(prefix)
 
     fun openWorkspaceFilePreview(relativePath: String) {
         viewModelScope.launch {
@@ -1764,6 +1779,141 @@ class CapitainViewModel(application: Application) : AndroidViewModel(application
         auraFadeJob = viewModelScope.launch {
             delay(480L)
             _uiState.value = _uiState.value.copy(aura = AuraState())
+        }
+    }
+
+    fun selectFocusMode(mode: FocusMode) {
+        focusJob?.cancel()
+        _uiState.value = _uiState.value.copy(
+            focusTimer = _uiState.value.focusTimer.copy(
+                running = false,
+                mode = mode,
+                remainingSeconds = mode.seconds,
+                totalSeconds = mode.seconds
+            )
+        )
+    }
+
+    fun toggleFocusTimer() {
+        val current = _uiState.value.focusTimer
+        if (current.running) {
+            focusJob?.cancel()
+            _uiState.value = _uiState.value.copy(focusTimer = current.copy(running = false))
+            return
+        }
+        val startRemaining = if (current.remainingSeconds <= 0) current.mode.seconds else current.remainingSeconds
+        _uiState.value = _uiState.value.copy(
+            focusTimer = current.copy(running = true, remainingSeconds = startRemaining)
+        )
+        focusJob?.cancel()
+        focusJob = viewModelScope.launch {
+            while (_uiState.value.focusTimer.running && _uiState.value.focusTimer.remainingSeconds > 0) {
+                delay(1000L)
+                val now = _uiState.value.focusTimer
+                if (!now.running) break
+                val next = (now.remainingSeconds - 1).coerceAtLeast(0)
+                if (next == 0) {
+                    val rounds = if (now.mode != FocusMode.BREAK_5) now.completedRounds + 1 else now.completedRounds
+                    _uiState.value = _uiState.value.copy(
+                        focusTimer = now.copy(running = false, remainingSeconds = 0, completedRounds = rounds),
+                        statusMessage = "¡Sesión de ${now.mode.label} completada!"
+                    )
+                    if (!voice.isMediaSilenced.value) {
+                        voice.speakQuickStatus("Jefe, completaste la sesión de ${now.mode.label}.")
+                    }
+                    break
+                } else {
+                    _uiState.value = _uiState.value.copy(focusTimer = now.copy(remainingSeconds = next))
+                }
+            }
+        }
+    }
+
+    fun resetFocusTimer() {
+        focusJob?.cancel()
+        val mode = _uiState.value.focusTimer.mode
+        _uiState.value = _uiState.value.copy(
+            focusTimer = _uiState.value.focusTimer.copy(
+                running = false,
+                remainingSeconds = mode.seconds,
+                totalSeconds = mode.seconds
+            )
+        )
+    }
+
+    fun toggleStopwatch() {
+        val current = _uiState.value.focusTimer
+        if (current.stopwatchRunning) {
+            stopwatchJob?.cancel()
+            _uiState.value = _uiState.value.copy(focusTimer = current.copy(stopwatchRunning = false))
+            return
+        }
+        _uiState.value = _uiState.value.copy(focusTimer = current.copy(stopwatchRunning = true))
+        stopwatchJob?.cancel()
+        stopwatchJob = viewModelScope.launch {
+            while (_uiState.value.focusTimer.stopwatchRunning) {
+                delay(1000L)
+                val now = _uiState.value.focusTimer
+                if (!now.stopwatchRunning) break
+                _uiState.value = _uiState.value.copy(
+                    focusTimer = now.copy(stopwatchSeconds = now.stopwatchSeconds + 1)
+                )
+            }
+        }
+    }
+
+    fun resetStopwatch() {
+        stopwatchJob?.cancel()
+        _uiState.value = _uiState.value.copy(
+            focusTimer = _uiState.value.focusTimer.copy(stopwatchRunning = false, stopwatchSeconds = 0)
+        )
+    }
+
+    private fun handleFocusCommand(action: String, minutes: Int): String {
+        return when (action) {
+            "pause" -> {
+                focusJob?.cancel()
+                _uiState.value = _uiState.value.copy(focusTimer = _uiState.value.focusTimer.copy(running = false))
+                "Sesión de enfoque en pausa, jefe."
+            }
+            "reset" -> {
+                resetFocusTimer()
+                "Temporizador de enfoque reiniciado, jefe."
+            }
+            "stopwatch_start" -> {
+                if (!_uiState.value.focusTimer.stopwatchRunning) toggleStopwatch()
+                "Cronómetro en marcha, jefe."
+            }
+            "stopwatch_pause" -> {
+                stopwatchJob?.cancel()
+                _uiState.value = _uiState.value.copy(focusTimer = _uiState.value.focusTimer.copy(stopwatchRunning = false))
+                val secs = _uiState.value.focusTimer.stopwatchSeconds
+                "Cronómetro pausado en ${secs / 60} min ${secs % 60} s, jefe."
+            }
+            "stopwatch_reset" -> {
+                resetStopwatch()
+                "Cronómetro reiniciado a cero, jefe."
+            }
+            else -> {
+                val safeMins = minutes.coerceIn(1, 180)
+                val mode = when (safeMins) {
+                    5 -> FocusMode.BREAK_5
+                    45 -> FocusMode.DEEP_45
+                    else -> FocusMode.FOCUS_25
+                }
+                focusJob?.cancel()
+                _uiState.value = _uiState.value.copy(
+                    focusTimer = _uiState.value.focusTimer.copy(
+                        mode = mode,
+                        totalSeconds = safeMins * 60,
+                        remainingSeconds = safeMins * 60,
+                        running = false
+                    )
+                )
+                toggleFocusTimer()
+                navigate(AppDestination.AGENDA)
+                "Iniciando enfoque de $safeMins minutos, jefe."
+            }
         }
     }
 

@@ -1142,17 +1142,22 @@ private fun ConsoleSheetOverlay(
             }
 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
+                items(defaultQuickLaunchApps.take(6), key = { it.key }) { appItem ->
                     AssistChip(
-                        onClick = { onOpenUrlInWindow("youtube", "YouTube") },
-                        label = { Text("YouTube interno") },
-                        leadingIcon = { Icon(Icons.Outlined.PlayCircle, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        onClick = { onOpenUrlInWindow(appItem.query, appItem.label) },
+                        label = { Text(appItem.label) },
+                        leadingIcon = {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(appItem.dotColor, CircleShape)
+                            )
+                        },
                         colors = AssistChipDefaults.assistChipColors(
                             containerColor = ObsidianElevated,
-                            labelColor = TitaniumPrimary,
-                            leadingIconContentColor = CyanPresence
+                            labelColor = TitaniumPrimary
                         ),
-                        border = BorderStroke(1.dp, CyanPresence.copy(alpha = 0.55f))
+                        border = BorderStroke(1.dp, appItem.dotColor.copy(alpha = 0.45f))
                     )
                 }
                 item {

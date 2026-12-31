@@ -1,0 +1,8 @@
+NAME="Ubuntu"
+VERSION="24.04.1 LTS (Noble Numbat)"
+ID=ubuntu
+ID_LIKE=debian
+PRETTY_NAME="Ubuntu 24.04 LTS · C.A.P.I.T.A.I.N. Compiled Shell Layer"
+VERSION_ID="24.04"
+HOME_URL="https://ubuntu.com/"
+CAPITAIN_MODE="bundled-userland-shell"

@@ -509,26 +509,33 @@ private fun CapitainRoot(
                                 activeVoiceBackend = activeVoiceBackend,
                                 onCycleVoiceFont = { viewModel.cycleVoiceFontPreset() }
                             )
-                            AppDestination.TERMINAL -> TerminalScreen(
-                                entries = uiState.terminalEntries,
-                                env = uiState.shellEnv,
-                                workspaceFiles = uiState.workspaceFiles,
-                                workspaceDir = uiState.workspaceDir,
-                                playbooks = uiState.playbooks,
-                                previewFileTitle = uiState.previewFileTitle,
-                                previewFileContent = uiState.previewFileContent,
-                                onRunCommand = { viewModel.runShellCommand(it) },
-                                onClearTerminal = { viewModel.clearTerminal() },
-                                onRefreshWorkspace = { viewModel.refreshShellWorkspace(it) },
-                                onOpenWorkspaceFile = { viewModel.openWorkspaceFilePreview(it) },
-                                onDismissFilePreview = { viewModel.dismissWorkspaceFilePreview() },
-                                onCreateWorkspaceFile = { path, body -> viewModel.createWorkspaceFile(path, body) },
-                                onDeleteWorkspaceFile = { viewModel.deleteWorkspaceFile(it) },
-                                onGenerateUbuntuScript = { viewModel.generateUbuntuSetupScript() },
-                                onOpenTermux = { viewModel.openTermuxCompanion() },
-                                onRunPlaybook = { viewModel.runPlaybook(it) },
-                                onCreatePlaybook = { id, name, desc, cmds -> viewModel.createPlaybook(id, name, desc, cmds) }
-                            )
+                            AppDestination.TERMINAL -> {
+                                val shellHistory = remember(uiState.terminalEntries.size, uiState.shellEnv) {
+                                    viewModel.getShellHistory()
+                                }
+                                TerminalScreen(
+                                    entries = uiState.terminalEntries,
+                                    env = uiState.shellEnv,
+                                    workspaceFiles = uiState.workspaceFiles,
+                                    workspaceDir = uiState.workspaceDir,
+                                    playbooks = uiState.playbooks,
+                                    previewFileTitle = uiState.previewFileTitle,
+                                    previewFileContent = uiState.previewFileContent,
+                                    onRunCommand = { viewModel.runShellCommand(it) },
+                                    onClearTerminal = { viewModel.clearTerminal() },
+                                    onRefreshWorkspace = { viewModel.refreshShellWorkspace(it) },
+                                    onOpenWorkspaceFile = { viewModel.openWorkspaceFilePreview(it) },
+                                    onDismissFilePreview = { viewModel.dismissWorkspaceFilePreview() },
+                                    onCreateWorkspaceFile = { path, body -> viewModel.createWorkspaceFile(path, body) },
+                                    onDeleteWorkspaceFile = { viewModel.deleteWorkspaceFile(it) },
+                                    onGenerateUbuntuScript = { viewModel.generateUbuntuSetupScript() },
+                                    onOpenTermux = { viewModel.openTermuxCompanion() },
+                                    onRunPlaybook = { viewModel.runPlaybook(it) },
+                                    onCreatePlaybook = { id, name, desc, cmds -> viewModel.createPlaybook(id, name, desc, cmds) },
+                                    commandHistory = shellHistory,
+                                    onGetSuggestions = { viewModel.getShellSuggestions(it) }
+                                )
+                            }
                             AppDestination.AGENDA -> AgendaToolsScreen(
                                 weather = uiState.weather,
                                 weatherLoading = uiState.weatherLoading,
@@ -588,7 +595,14 @@ private fun CapitainRoot(
                                 onReplyNotification = { key, msg -> viewModel.replyNotification(key, msg) },
                                 onClearNotifications = { viewModel.clearNotifications() },
                                 onLoadPodcastFeed = { viewModel.loadPodcastFeed(it) },
-                                onPlayPodcast = { viewModel.playPodcastEpisode(it) }
+                                onPlayPodcast = { viewModel.playPodcastEpisode(it) },
+                                focusTimer = uiState.focusTimer,
+                                onSelectFocusMode = { viewModel.selectFocusMode(it) },
+                                onToggleFocusTimer = { viewModel.toggleFocusTimer() },
+                                onResetFocusTimer = { viewModel.resetFocusTimer() },
+                                onToggleStopwatch = { viewModel.toggleStopwatch() },
+                                onResetStopwatch = { viewModel.resetStopwatch() },
+                                onLaunchInApp = { query, title, kind -> viewModel.openInAppWindow(query, title, kind) }
                             )
                             AppDestination.MEMORY -> MemoryHubScreen(
                                 facts = facts,

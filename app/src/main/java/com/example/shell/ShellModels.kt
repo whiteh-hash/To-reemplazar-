@@ -39,7 +39,10 @@ data class ShellEnvironmentSnapshot(
     val shizukuUid: Int,
     val termuxInstalled: Boolean,
     val termuxVersion: String,
-    val ubuntuBridgeScriptReady: Boolean
+    val ubuntuBridgeScriptReady: Boolean,
+    val currentDir: String = "~",
+    val ubuntuLayerVersion: String = "24.04 LTS",
+    val aliasesCount: Int = 0
 )
 
 data class WorkspaceFileItem(

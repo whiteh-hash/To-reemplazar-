@@ -1,5 +1,6 @@
 package com.example.brain
 
+import com.example.system.SmartUtilities
 import com.example.ui.windows.InAppAppCatalog
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -15,6 +16,7 @@ sealed interface DeterministicMatch {
     data object OpenTerminal : DeterministicMatch
     data class MoodSwitch(val moodName: String) : DeterministicMatch
     data object UndoRequest : DeterministicMatch
+    data class FocusCommand(val action: String, val minutes: Int = 0) : DeterministicMatch
     data class InAppWindowRequest(
         val urlOrQuery: String,
         val title: String,
@@ -209,6 +211,27 @@ object DeterministicRouter {
         if (text.contains("qué hora") || text.contains("que hora") || text == "hora") {
             val fmt = SimpleDateFormat("HH:mm", Locale.forLanguageTag("es-419"))
             return DeterministicMatch.LocalAnswer("Son las ${fmt.format(Date())}, jefe.")
+        }
+        if (text.contains("pomodoro") || text.contains("sesión de enfoque") || text.contains("sesion de enfoque")) {
+            val mins = Regex("""(\d{1,3})\s*(?:min|minutos?)""").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            return when {
+                text.contains("pausa") || text.contains("detén") || text.contains("deten") -> DeterministicMatch.FocusCommand("pause")
+                text.contains("reinicia") || text.contains("reset") -> DeterministicMatch.FocusCommand("reset")
+                else -> DeterministicMatch.FocusCommand("start", mins ?: 25)
+            }
+        }
+        if (text.contains("descanso") && (text.contains("5 min") || text.contains("inicia") || text.contains("pon"))) {
+            return DeterministicMatch.FocusCommand("start", 5)
+        }
+        if (text.contains("cronómetro") || text.contains("cronometro")) {
+            return when {
+                text.contains("reinicia") || text.contains("cero") || text.contains("reset") -> DeterministicMatch.FocusCommand("stopwatch_reset")
+                text.contains("pausa") || text.contains("para") || text.contains("detén") || text.contains("deten") -> DeterministicMatch.FocusCommand("stopwatch_pause")
+                else -> DeterministicMatch.FocusCommand("stopwatch_start")
+            }
+        }
+        SmartUtilities.tryHandleVoiceQuery(original)?.let { answer ->
+            return DeterministicMatch.LocalAnswer(answer)
         }
         if (text.contains("enciende linterna") || text.contains("prende linterna") || text.contains("activa linterna")) {
             return DeterministicMatch.ToolRequest("set_flashlight", JSONObject().put("enabled", true).toString())
